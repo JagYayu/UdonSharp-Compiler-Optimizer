@@ -1,0 +1,9 @@
+* text=auto eol=lf
+
+*.cs   text eol=lf
+*.md   text eol=lf
+*.ps1  text eol=crlf
+*.json text eol=lf
+
+# Patches must stay byte-exact, never normalize them
+*.patch -text

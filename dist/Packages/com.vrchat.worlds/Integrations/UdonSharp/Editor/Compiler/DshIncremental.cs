@@ -1,0 +1,389 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Security.Cryptography;
+using System.Text;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
+using UnityEngine;
+
+namespace UdonSharp.Compiler
+{
+    /// <summary>
+    /// DSH_OPT: Dependency aware per-program incremental compile cache.
+    ///
+    /// Every program records which user types appear in its emitted Udon assembly ("# Calling" comments
+    /// and extern symbol names). A program is only re-bound/re-emitted when the file declaring the
+    /// program changed, a file declaring one of those referenced types changed, a new file appeared or
+    /// a file was deleted (the last two fall back to a conservative full rebuild).
+    /// </summary>
+    internal static class DshIncremental
+    {
+        /// <summary>DSH_OPT: set to true to log per phase/program timings while profiling a compile.</summary>
+        internal static readonly bool ProbeEnabled = false;
+
+        private const int CacheVersion = 4;
+        private const string CachePath = "Library/UdonSharpCache/DSHIncremental.json";
+
+        [Serializable]
+        private class FileEntry
+        {
+            public string path;
+            public string hash;
+        }
+
+        [Serializable]
+        private class ProgramEntry
+        {
+            public string path;
+            public string deps;
+        }
+
+        [Serializable]
+        private class Store
+        {
+            public int version;
+            public List<FileEntry> files = new List<FileEntry>();
+            public List<ProgramEntry> programs = new List<ProgramEntry>();
+        }
+
+        private static Dictionary<string, string> _storedFiles;
+        private static Dictionary<string, string> _storedPrograms;
+        private static bool _loaded;
+
+        private static void Load()
+        {
+            if (_loaded)
+                return;
+
+            _loaded = true;
+            _storedFiles = new Dictionary<string, string>();
+            _storedPrograms = new Dictionary<string, string>();
+
+            try
+            {
+                if (!File.Exists(CachePath))
+                    return;
+
+                Store store = JsonUtility.FromJson<Store>(File.ReadAllText(CachePath));
+                if (store == null || store.version != CacheVersion)
+                    return;
+
+                if (store.files != null)
+                {
+                    foreach (FileEntry entry in store.files)
+                    {
+                        if (entry != null && !string.IsNullOrEmpty(entry.path) && entry.hash != null)
+                            _storedFiles[entry.path] = entry.hash;
+                    }
+                }
+
+                if (store.programs != null)
+                {
+                    foreach (ProgramEntry entry in store.programs)
+                    {
+                        if (entry != null && !string.IsNullOrEmpty(entry.path))
+                            _storedPrograms[entry.path] = entry.deps ?? string.Empty;
+                    }
+                }
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning("[DSH] incremental cache load failed: " + e.Message);
+            }
+        }
+
+        private static string Normalize(string path)
+        {
+            return string.IsNullOrEmpty(path) ? string.Empty : path.Replace('\\', '/');
+        }
+
+        public static string GetKey(ModuleBinding module)
+        {
+            return Normalize(module.filePath);
+        }
+
+        private static string HashText(string text)
+        {
+            using (SHA256 sha = SHA256.Create())
+            {
+                byte[] hash = sha.ComputeHash(Encoding.UTF8.GetBytes(text ?? string.Empty));
+                StringBuilder sb = new StringBuilder(hash.Length * 2);
+                foreach (byte b in hash)
+                    sb.Append(b.ToString("x2"));
+
+                return sb.ToString();
+            }
+        }
+
+        private static string Sanitize(string name)
+        {
+            if (string.IsNullOrEmpty(name))
+                return string.Empty;
+
+            StringBuilder sb = new StringBuilder(name.Length);
+            foreach (char c in name)
+            {
+                if (c == '.' || c == '+' || c == '<' || c == '>' || c == ',' || c == ' ' || c == '[' || c == ']')
+                    continue;
+
+                sb.Append(c);
+            }
+
+            return sb.ToString();
+        }
+
+        private static void AddName(HashSet<string> names, string name)
+        {
+            if (string.IsNullOrEmpty(name))
+                return;
+
+            names.Add(Sanitize(name));
+
+            int lastDot = name.LastIndexOf('.');
+            if (lastDot >= 0 && lastDot < name.Length - 1)
+                names.Add(Sanitize(name.Substring(lastDot + 1)));
+        }
+
+        private static string BuildFullName(SyntaxNode node)
+        {
+            List<string> parts = new List<string>();
+
+            for (SyntaxNode current = node; current != null; current = current.Parent)
+            {
+                BaseTypeDeclarationSyntax typeDeclaration = current as BaseTypeDeclarationSyntax;
+                if (typeDeclaration != null)
+                {
+                    parts.Add(typeDeclaration.Identifier.ValueText);
+                    continue;
+                }
+
+                NamespaceDeclarationSyntax namespaceDeclaration = current as NamespaceDeclarationSyntax;
+                if (namespaceDeclaration != null)
+                    parts.Add(namespaceDeclaration.Name.ToString());
+            }
+
+            if (parts.Count == 0)
+                return string.Empty;
+
+            parts.Reverse();
+            return string.Join(".", parts);
+        }
+
+        private static void CollectDeclaredTypeNames(SyntaxTree tree, HashSet<string> names)
+        {
+            if (tree == null)
+                return;
+
+            foreach (SyntaxNode node in tree.GetRoot().DescendantNodes())
+            {
+                BaseTypeDeclarationSyntax declaration = node as BaseTypeDeclarationSyntax;
+                if (declaration == null)
+                    continue;
+
+                string fullName = BuildFullName(declaration);
+                if (fullName.Length == 0)
+                    fullName = declaration.Identifier.ValueText;
+
+                AddName(names, fullName);
+            }
+        }
+
+        /// <summary>
+        /// Extracts the user types referenced by an emitted uasm file: extern symbols ("Type.___Member")
+        /// and caller comments ("# Calling Type.Member("). User methods are inlined, but every call site
+        /// keeps the original declaring type in its comment.
+        /// </summary>
+        private static string HarvestDeps(string uasm)
+        {
+            HashSet<string> names = new HashSet<string>();
+
+            int symbolIdx = uasm.IndexOf(".___", StringComparison.Ordinal);
+            while (symbolIdx >= 0)
+            {
+                int start = symbolIdx - 1;
+                while (start >= 0)
+                {
+                    char c = uasm[start];
+                    if (!char.IsLetterOrDigit(c) && c != '_' && c != '.')
+                        break;
+
+                    start--;
+                }
+
+                if (symbolIdx - start > 1)
+                    AddName(names, uasm.Substring(start + 1, symbolIdx - start - 1));
+
+                symbolIdx = uasm.IndexOf(".___", symbolIdx + 4, StringComparison.Ordinal);
+            }
+
+            const string callPrefix = "# Calling ";
+            int callIdx = uasm.IndexOf(callPrefix, StringComparison.Ordinal);
+            while (callIdx >= 0)
+            {
+                int lineEnd = uasm.IndexOf('\n', callIdx);
+                if (lineEnd < 0)
+                    lineEnd = uasm.Length;
+
+                int paren = uasm.IndexOf('(', callIdx);
+                if (paren > callIdx && paren < lineEnd)
+                {
+                    int nameStart = callIdx + callPrefix.Length;
+                    int lastDot = uasm.LastIndexOf('.', paren - 1, paren - nameStart);
+                    if (lastDot > nameStart)
+                        AddName(names, uasm.Substring(nameStart, lastDot - nameStart));
+                }
+
+                callIdx = uasm.IndexOf(callPrefix, lineEnd, StringComparison.Ordinal);
+            }
+
+            List<string> sorted = new List<string>(names);
+            sorted.Sort(StringComparer.Ordinal);
+            return string.Join("|", sorted.ToArray());
+        }
+
+        public static (INamedTypeSymbol, ModuleBinding)[] Filter((INamedTypeSymbol, ModuleBinding)[] bindings, CompilationContext context)
+        {
+            Load();
+
+            bool force = context.Options.DshForceFullRecompile;
+            ModuleBinding[] modules = context.ModuleBindings ?? new ModuleBinding[0];
+
+            HashSet<string> currentFiles = new HashSet<string>();
+            List<ModuleBinding> changedModules = new List<ModuleBinding>();
+
+            foreach (ModuleBinding module in modules)
+            {
+                if (module == null)
+                    continue;
+
+                string path = GetKey(module);
+                string hash = HashText(module.sourceText);
+                currentFiles.Add(path);
+                context.DshFingerprints[path] = hash;
+
+                if (!_storedFiles.TryGetValue(path, out string storedHash) || storedHash != hash)
+                    changedModules.Add(module);
+            }
+
+            int deletedFiles = 0;
+            foreach (string storedPath in _storedFiles.Keys)
+            {
+                if (!currentFiles.Contains(storedPath))
+                    deletedFiles++;
+            }
+
+            HashSet<string> changedNames = new HashSet<string>();
+            foreach (ModuleBinding module in changedModules)
+                CollectDeclaredTypeNames(module.tree, changedNames);
+
+            bool forceAll = force || deletedFiles > 0;
+
+            List<(INamedTypeSymbol, ModuleBinding)> toCompile = new List<(INamedTypeSymbol, ModuleBinding)>(bindings.Length);
+            HashSet<string> currentPrograms = new HashSet<string>(bindings.Length);
+
+            foreach ((INamedTypeSymbol, ModuleBinding) binding in bindings)
+            {
+                string key = GetKey(binding.Item2);
+                currentPrograms.Add(key);
+
+                bool dirty = forceAll || !binding.Item2.dshHasProgram;
+
+                if (!dirty)
+                {
+                    foreach (ModuleBinding module in changedModules)
+                    {
+                        if (GetKey(module) == key)
+                        {
+                            dirty = true;
+                            break;
+                        }
+                    }
+                }
+
+                if (!dirty)
+                {
+                    if (!_storedPrograms.TryGetValue(key, out string deps))
+                    {
+                        dirty = true;
+                    }
+                    else if (deps.Length > 0 && changedNames.Count > 0)
+                    {
+                        foreach (string dep in deps.Split('|'))
+                        {
+                            if (dep.Length > 0 && changedNames.Contains(dep))
+                            {
+                                dirty = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if (dirty)
+                    toCompile.Add(binding);
+                else
+                {
+                    binding.Item2.dshSkipped = true;
+                    context.DshSkippedCount++;
+                }
+            }
+
+            context.DshCurrentPrograms = currentPrograms;
+
+            return toCompile.ToArray();
+        }
+
+        public static void Commit(CompilationContext context)
+        {
+            Load();
+
+            Dictionary<string, string> programs = new Dictionary<string, string>(_storedPrograms);
+
+            foreach (ModuleBinding module in context.ModuleBindings)
+            {
+                if (module == null || module.programAsset == null || string.IsNullOrEmpty(module.assembly))
+                    continue;
+
+                programs[GetKey(module)] = HarvestDeps(module.assembly);
+            }
+
+            if (context.DshCurrentPrograms != null)
+            {
+                List<string> stale = new List<string>();
+
+                foreach (string path in programs.Keys)
+                {
+                    if (!context.DshCurrentPrograms.Contains(path))
+                        stale.Add(path);
+                }
+
+                foreach (string path in stale)
+                    programs.Remove(path);
+            }
+
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(CachePath));
+
+                Store store = new Store { version = CacheVersion };
+
+                foreach (KeyValuePair<string, string> pair in context.DshFingerprints)
+                    store.files.Add(new FileEntry { path = pair.Key, hash = pair.Value });
+
+                foreach (KeyValuePair<string, string> pair in programs)
+                    store.programs.Add(new ProgramEntry { path = pair.Key, deps = pair.Value });
+
+                File.WriteAllText(CachePath, JsonUtility.ToJson(store));
+
+                _loaded = true;
+                _storedFiles = new Dictionary<string, string>(context.DshFingerprints);
+                _storedPrograms = programs;
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning("[DSH] incremental cache save failed: " + e.Message);
+            }
+        }
+    }
+}
