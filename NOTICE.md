@@ -11,8 +11,11 @@ The files under `dist/Packages/com.vrchat.worlds/...` are modified excerpts of
 They remain subject to the VRChat SDK License:
 <https://hello.vrchat.com/legal/sdk>
 
-UdonSharp itself was originally published by Merlin (MIT); the UdonSharp code
-inside the VRChat SDK is redistributed by VRChat as part of the SDK.
+UdonSharp was originally created by Merlin. The version distributed inside the
+VRChat SDK has been substantially modified by VRChat Inc. (including the v1
+Roslyn compiler this patch targets); the files in dist/ come from that version
+and are therefore subject to the VRChat SDK License, not to Merlin's original
+MIT grant.
 
 If you are a rights holder and believe this repository should not contain these
 files, please open an issue and they will be removed promptly. The patch itself
@@ -24,4 +27,5 @@ the recommended installation method.
 
 The install scripts, documentation and the incremental-compile implementation
 added by this project (`dist/.../Editor/Compiler/DshIncremental.cs` and the
-`DSH_OPT` marked hunks) are provided under the MIT License, see `LICENSE`.
+`DSH_OPT` marked hunks) are provided under the WTFPL (Do What The Fuck You Want
+To Public License), see `LICENSE`.

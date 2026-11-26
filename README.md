@@ -166,7 +166,7 @@ If you installed with the script, run `install.ps1 -Project <path> -Revert`: it 
 
 - This is an **unofficial** project, not affiliated with or endorsed by VRChat Inc.
 - The seven files under `dist/` are modified copies of **VRChat SDK - Worlds 3.10.6**, © VRChat Inc., and remain governed by the [VRChat SDK License](https://hello.vrchat.com/legal/sdk) — see [NOTICE.md](NOTICE.md).
-- This project's own additions (`DshIncremental.cs`, the `DSH_OPT` hunks, the install script and docs) are released under [MIT](LICENSE).
+- This project's own additions (`DshIncremental.cs`, the `DSH_OPT` hunks, the install script and docs) are released under the [WTFPL](LICENSE) (Do What The Fuck You Want To Public License).
 - Use at your own risk. If you are a rights holder and want these files removed, open an issue and they will be taken down promptly.
 
 ---

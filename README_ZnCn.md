@@ -166,7 +166,7 @@ Console 里会多出这类日志：
 
 - 本仓库是**非官方**项目，与 VRChat Inc. 无关联，也未获其背书。
 - `dist/` 下的 7 个文件是 **VRChat SDK - Worlds 3.10.6** 的修改版，版权归 VRChat Inc.，仍受 [VRChat SDK 许可](https://hello.vrchat.com/legal/sdk) 约束，详见 [NOTICE.md](NOTICE.md)。
-- 本仓库新增的代码（`DshIncremental.cs`、标注 `DSH_OPT` 的改动、安装脚本与文档）以 [MIT](LICENSE) 授权。
+- 本仓库新增的代码（`DshIncremental.cs`、标注 `DSH_OPT` 的改动、安装脚本与文档）以 [WTFPL](LICENSE)（Do What The Fuck You Want To Public License）授权——随你怎么用。
 - 使用本补丁造成的任何问题由使用者自行承担；若你是权利人并认为本仓库不应包含这些文件，请开 issue，会立即移除。
 
 ---
