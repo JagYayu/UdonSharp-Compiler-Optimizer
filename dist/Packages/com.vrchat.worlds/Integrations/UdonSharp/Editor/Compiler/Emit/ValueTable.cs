@@ -1,4 +1,4 @@
-﻿
+
 using System;
 using System.Collections.Generic;
 using UdonSharp.Compiler.Assembly;
@@ -43,10 +43,10 @@ namespace UdonSharp.Compiler.Emit
 
         private HashSet<string> _nameCollisionCheckSet;
 
-        // DSH_OPT: values that DirtyAllValues can dirty; constants/locals/internals are always skipped there
+        // U#_OPT: values that DirtyAllValues can dirty; constants/locals/internals are always skipped there
         private List<Value> _dirtyableValues;
 
-        // DSH_OPT: memoized constant lookup instead of a linear scan over every global value
+        // U#_OPT: memoized constant lookup instead of a linear scan over every global value
         private Dictionary<ConstantLookupKey, Value> _constantValueCache;
 
         private struct ConstantLookupKey : IEquatable<ConstantLookupKey>
@@ -88,7 +88,7 @@ namespace UdonSharp.Compiler.Emit
         {
             Module = module;
             ParentTable = parent;
-            _nameCollisionCheckSet = new HashSet<string>(); // DSH_OPT: chain lookup in NamesContain instead of copying the parent set
+            _nameCollisionCheckSet = new HashSet<string>(); // U#_OPT: chain lookup in NamesContain instead of copying the parent set
         }
 
         private bool _initialized;
@@ -99,7 +99,7 @@ namespace UdonSharp.Compiler.Emit
                 _childTables = new List<ValueTable>();
                 _values = new List<Value>();
 
-                _uniqueIDTracker = new Dictionary<string, int>(); // DSH_OPT: chain lookup in TryGetCounter instead of copying the parent dictionary
+                _uniqueIDTracker = new Dictionary<string, int>(); // U#_OPT: chain lookup in TryGetCounter instead of copying the parent dictionary
 
                 _userValues = new Dictionary<Symbol, Value>();
 
@@ -120,7 +120,7 @@ namespace UdonSharp.Compiler.Emit
 
         public Value GetConstantValue(TypeSymbol type, object value, string debugName = null)
         {
-            Dictionary<ConstantLookupKey, Value> cache = GlobalTable._constantValueCache; // DSH_OPT
+            Dictionary<ConstantLookupKey, Value> cache = GlobalTable._constantValueCache; // U#_OPT
             if (cache == null)
             {
                 cache = new Dictionary<ConstantLookupKey, Value>();
@@ -133,7 +133,7 @@ namespace UdonSharp.Compiler.Emit
             if (cache.TryGetValue(key, out foundValue))
                 return foundValue;
 
-            // DSH_OPT: fallback for values whose hash/equals do not round-trip consistently
+            // U#_OPT: fallback for values whose hash/equals do not round-trip consistently
             foreach (Value globalValue in GlobalTable._values)
             {
                 if ((globalValue.Flags & Value.ValueFlags.Constant) != 0 &&
@@ -149,7 +149,7 @@ namespace UdonSharp.Compiler.Emit
             Value constVal = GlobalTable.CreateValueInternal(type, null, Value.ValueFlags.Constant, debugName);
 
             constVal.DefaultValue = value;
-            cache[key] = constVal; // DSH_OPT
+            cache[key] = constVal; // U#_OPT
 
             return constVal;
         }
@@ -234,7 +234,7 @@ namespace UdonSharp.Compiler.Emit
             return newValue;
         }
 
-        // DSH_OPT: walk the parent chain instead of copying the whole name set into every child table
+        // U#_OPT: walk the parent chain instead of copying the whole name set into every child table
         private bool NamesContain(string name)
         {
             for (ValueTable table = this; table != null; table = table.ParentTable)
@@ -246,7 +246,7 @@ namespace UdonSharp.Compiler.Emit
             return false;
         }
 
-        // DSH_OPT: walk the parent chain instead of copying the whole counter dictionary into every child table
+        // U#_OPT: walk the parent chain instead of copying the whole counter dictionary into every child table
         private bool TryGetCounter(string name, out int counter)
         {
             for (ValueTable table = this; table != null; table = table.ParentTable)
@@ -302,7 +302,7 @@ namespace UdonSharp.Compiler.Emit
                 
                 string valueName = $"__{namePrefix}{(symbolName != null ? $"{symbolName}_" : "")}{type.UdonType.ExternSignature}";
 
-                if (!TryGetCounter(valueName, out int counter)) // DSH_OPT
+                if (!TryGetCounter(valueName, out int counter)) // U#_OPT
                 {
                     _uniqueIDTracker.Add(valueName, 0);
                 }
@@ -312,7 +312,7 @@ namespace UdonSharp.Compiler.Emit
                 _uniqueIDTracker[valueName] = counter + 1;
             }
 
-            if (NamesContain(uniqueName)) // DSH_OPT
+            if (NamesContain(uniqueName)) // U#_OPT
                 throw new InvalidOperationException($"Cannot allocate a symbol with the same name twice: {uniqueName}");
 
             _nameCollisionCheckSet.Add(uniqueName);
@@ -331,7 +331,7 @@ namespace UdonSharp.Compiler.Emit
             
             _values.Add(newVal);
 
-            // DSH_OPT: keep a compact list of the values DirtyAllValues would not skip
+            // U#_OPT: keep a compact list of the values DirtyAllValues would not skip
             if ((flags & (Value.ValueFlags.Constant | Value.ValueFlags.Local | Value.ValueFlags.Internal | Value.ValueFlags.InternalGlobal)) == 0)
             {
                 if (_dirtyableValues == null)
@@ -423,7 +423,7 @@ namespace UdonSharp.Compiler.Emit
 
             while (currentTable != null)
             {
-                List<Value> dirtyableValues = currentTable._dirtyableValues; // DSH_OPT: skip constants/locals/internals entirely
+                List<Value> dirtyableValues = currentTable._dirtyableValues; // U#_OPT: skip constants/locals/internals entirely
 
                 if (dirtyableValues != null)
                 {

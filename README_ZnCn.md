@@ -60,11 +60,11 @@
 |---|---|
 | `Editor/Compiler/Emit/ValueTable.cs` | 名字集合 / 计数器改为**父链查找**（不再逐作用域拷贝）；新增 `_dirtyableValues` 让 `DirtyAllValues` 只遍历可脏值；`GetConstantValue` 加 **记忆化缓存** |
 | `Editor/Compiler/Assembly/AssemblyModule.cs` | `BuildUasmStr` 的 `StringBuilder` **预分配**容量（`_instructions.Count * 48 + 4096`） |
-| `Editor/Compiler/DshIncremental.cs` | **新增**：增量编译核心（文件 SHA256 指纹 + 依赖类型名失效判断 + 缓存 `Library/UdonSharpCache/DSHIncremental.json`） |
-| `Editor/Compiler/UdonSharpCompilerV1.cs` | 接入增量编译：只 Bind/Emit 需要重编的程序；`TickCompile` 跳过未编译程序；探针开关 `DshIncremental.ProbeEnabled` |
-| `Editor/Compiler/CompilationContext.cs` | 增加 `dshSkipped` / `dshHasProgram` / `DshFingerprints` / `DshCurrentPrograms` / `DshSkippedCount` |
-| `Editor/UdonSharpProgramAsset.cs` | `CompileAllCsPrograms` 把 `forceCompile` 和设置开关传给编译器（`DshForceFullRecompile`） |
-| `Editor/Editors/UdonSharpSettings.cs` | 设置面板新增 **"Incremental compile (DSH)"** 开关，默认开启 |
+| `Editor/Compiler/UdonSharpIncrementalCache.cs` | **新增**：增量编译核心（文件 SHA256 指纹 + 依赖类型名失效判断 + 缓存 `Library/UdonSharpCache/UdonSharpIncrementalCache.json`） |
+| `Editor/Compiler/UdonSharpCompilerV1.cs` | 接入增量编译：只 Bind/Emit 需要重编的程序；`TickCompile` 跳过未编译程序；探针开关 `UdonSharpIncrementalCache.ProbeEnabled` |
+| `Editor/Compiler/CompilationContext.cs` | 增加 `incrementalSkipped` / `hasSerializedProgram` / `SourceFingerprints` / `IncrementalPrograms` / `IncrementalSkippedCount` |
+| `Editor/UdonSharpProgramAsset.cs` | `CompileAllCsPrograms` 把 `forceCompile` 和设置开关传给编译器（`IncrementalForceFullRecompile`） |
+| `Editor/Editors/UdonSharpSettings.cs` | 设置面板新增 **"Incremental compile (U# Optimizer)"** 开关和 **"Clear U# Optimizer cache"** 按钮，开关默认开启 |
 
 ---
 
@@ -90,7 +90,7 @@
    cd /path/to/YourUnityProject
    git apply --check /path/to/repo/patch/udonsharp-compile-opt.patch   # 先试运行
    git apply /path/to/repo/patch/udonsharp-compile-opt.patch
-   git add -f Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/DshIncremental.cs
+   git add -f Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/UdonSharpIncrementalCache.cs
    ```
 
    **方式 C —— 手动复制**
@@ -98,9 +98,9 @@
    把 `dist/Packages/com.vrchat.worlds/Integrations/UdonSharp/**` 覆盖到项目内同名路径。
 
 4. 打开 Unity，等待脚本重新编译（会出现一次 domain reload，属正常）。
-5. 打开 **Project Settings → Udon Sharp → Compiler**，确认出现新选项 **"Incremental compile (DSH)"** 且为勾选状态。
+5. 打开 **Project Settings → Udon Sharp → Compiler**，确认出现新选项 **"Incremental compile (U# Optimizer)"** 且为勾选状态；同一区域还有 **Clear U# Optimizer cache** 按钮。
 
-首次编译是**全量**（用于建立指纹缓存），之后才有增量效果。
+首次编译是**全量**（用于建立指纹缓存），之后才有增量效果。已有的版本 5 缓存会自动迁移；1.0.0 的版本 4 缓存会被丢弃并重建一次。
 
 > 若 Console 报 `error CS`，先确认你的 `com.vrchat.worlds` 版本是 **3.10.6**；版本不符时不要强行使用，重新拿对应版本的源码打补丁。
 
@@ -110,7 +110,7 @@
 
 ### 增量编译开关
 
-**Project Settings → Udon Sharp → Compiler → Incremental compile (DSH)**
+**Project Settings → Udon Sharp → Compiler → Incremental compile (U# Optimizer)**
 
 - ✅ 开启（默认）：只重编"自身文件或依赖发生变化"的程序，其余直接复用上次的程序资产。
 - ⬜ 关闭：每次编译都全量重编（等价于原版行为，方便排查问题）。
@@ -122,8 +122,8 @@
 Console 里会多出这类日志：
 
 ```
-[DSH] incremental: compiling 1/53 programs, 52 unchanged skipped
-[DSH] incremental: 52 unchanged programs reused from cache
+[U# Optimizer] incremental: compiling 1/53 programs, 52 unchanged skipped
+[U# Optimizer] incremental: 52 unchanged programs reused from cache
 [UdonSharp] Compile of 1 script finished in 00:05.632
 ```
 
@@ -131,11 +131,11 @@ Console 里会多出这类日志：
 
 ### 清空增量缓存
 
-删除 `Library/UdonSharpCache/DSHIncremental.json`（或整个 `Library/UdonSharpCache`），下次编译自动重建；不会影响已有程序资产。
+打开 **Project Settings → Udon Sharp → Compiler → Clear U# Optimizer cache**。它会删除 `Library/UdonSharpCache/UdonSharpIncrementalCache.json`、清空内存缓存，下次编译为全量；不会影响已有程序资产。也可以手动删除该文件。
 
 ### 重新做性能测量
 
-把 `DshIncremental.ProbeEnabled` 改成 `true`（`Editor/Compiler/DshIncremental.cs` 顶部），编译时 Console 会打印 `[U# PROBE]` 各阶段耗时（Setup / Roslyn Emit / Bind / Emit+Assembly / 每程序 emit / uasm 各段）。**只在排查时打开**，探针本身有额外开销。
+把 `UdonSharpIncrementalCache.ProbeEnabled` 改成 `true`（`Editor/Compiler/UdonSharpIncrementalCache.cs` 顶部），编译时 Console 会打印 `[U# PROBE]` 各阶段耗时（Setup / Roslyn Emit / Bind / Emit+Assembly / 每程序 emit / uasm 各段）。**只在排查时打开**，探针本身有额外开销。
 
 ---
 
@@ -143,18 +143,18 @@ Console 里会多出这类日志：
 
 1. 关闭 Unity；
 2. 用第 2 步的备份覆盖回去（或从 VRChat Creator Companion / 官方 SDK 重新安装 `com.vrchat.worlds` 3.10.6）；
-3. 删除 `Library/UdonSharpCache/DSHIncremental.json`（可选）；
+3. 删除 `Library/UdonSharpCache/UdonSharpIncrementalCache.json`（可选）；
 4. 打开 Unity，设置面板中的开关会随之消失。
 
 如果项目是 git 仓库且本补丁是唯一改动：`git apply -R patch/udonsharp-compile-opt.patch` 即可反向清除。
-用脚本安装的，执行 `install.ps1 -Project <项目路径> -Revert`：它会从 `.backup/<时间戳>` 恢复原始文件，并删掉新增的 `DshIncremental.cs`。
+用脚本安装的，执行 `install.ps1 -Project <项目路径> -Revert`：它会从 `.backup/<时间戳>` 恢复原始文件，并删掉新增的 `UdonSharpIncrementalCache.cs`。
 
 ---
 
 ## 注意事项 / 已知限制
 
 - **升级 VRChat SDK 会覆盖这些文件**（`com.vrchat.worlds` 升级即整包替换），升级后需要重新应用本补丁，并先确认版本号仍是 3.10.6 的源码结构。
-- `Packages/.gitignore` 里的 `com.vrchat.*/` 会忽略整个包目录：**新增**的 `DshIncremental.cs` 不会出现在 `git status` 中，提交前需要 `git add -f` 一次。
+- `Packages/.gitignore` 里的 `com.vrchat.*/` 会忽略整个包目录：**新增**的 `UdonSharpIncrementalCache.cs` 不会出现在 `git status` 中，提交前需要 `git add -f` 一次。
 - **内存峰值依然约 9.9 GB**：41 MB 的 uasm 文本、92 万条指令对象、闭源汇编器的中间结构都还在。要降内存必须绕开文本汇编（直接构造 `IUdonProgram`），不在本补丁范围内。
 - **改 `level.cs` 仍需 ≈26 s**：`NecroLevel` 是单个程序，emit + 汇编无法并行。要再快只能拆分这个巨型程序（代价是跨行为调用要走 `SendCustomEvent`）。
 - 增量编译的依赖判断是从上次生成的 uasm 里反推类型名（`# Calling Type.Member(` 等符号），属于启发式：删文件、缓存缺失、程序还没有程序资产时都会保守地全量；若怀疑漏编，执行一次 Force Compile 或临时关闭开关即可。
@@ -166,7 +166,7 @@ Console 里会多出这类日志：
 
 - 本仓库是**非官方**项目，与 VRChat Inc. 无关联，也未获其背书。
 - `dist/` 下的 7 个文件是 **VRChat SDK - Worlds 3.10.6** 的修改版，版权归 VRChat Inc.，仍受 [VRChat SDK 许可](https://hello.vrchat.com/legal/sdk) 约束，详见 [NOTICE.md](NOTICE.md)。
-- 本仓库新增的代码（`DshIncremental.cs`、标注 `DSH_OPT` 的改动、安装脚本与文档）以 [WTFPL](LICENSE)（Do What The Fuck You Want To Public License）授权——随你怎么用。
+- 本仓库新增的代码（`UdonSharpIncrementalCache.cs`、标注 `U#_OPT` 的改动、安装脚本与文档）以 [WTFPL](LICENSE)（Do What The Fuck You Want To Public License）授权——随你怎么用。
 - 使用本补丁造成的任何问题由使用者自行承担；若你是权利人并认为本仓库不应包含这些文件，请开 issue，会立即移除。
 
 ---
@@ -175,9 +175,9 @@ Console 里会多出这类日志：
 
 - 入口：`UdonSharpProgramAsset.CompileAllCsPrograms(bool forceCompile, bool editorBuild)` → `UdonSharpCompilerV1.Compile(options)`。
 - 阶段：Setup → Roslyn Compile → Roslyn Emit → Bind → Emit + Udon Assembly →（主线程）ApplyProgram / Rehash / Scene Fixup。
-- 增量过滤点：`UdonSharpCompilerV1.Compile(context, options)` 内对 `rootTypes` 调 `DshIncremental.Filter(...)`，得到 `rootTypesToCompile`；Bind 与 Emit 只处理这个子集，`BuildUdonBehaviourInheritanceLookup` 仍用全集。
-- 缓存结构：`{ version: 4, entries: [{ path, fp }], programs: [{ path, deps[] }] }`（`Library/UdonSharpCache/DSHIncremental.json`）。
-- 探针开关：`DshIncremental.ProbeEnabled`。
+- 增量过滤点：`UdonSharpCompilerV1.Compile(context, options)` 内对 `rootTypes` 调 `UdonSharpIncrementalCache.Filter(...)`，得到 `rootTypesToCompile`；Bind 与 Emit 只处理这个子集，`BuildUdonBehaviourInheritanceLookup` 仍用全集。
+- 缓存结构：`{ version: 5, files: [{ path, hash }], programs: [{ path, deps }] }`（`Library/UdonSharpCache/UdonSharpIncrementalCache.json`）。
+- 探针开关：`UdonSharpIncrementalCache.ProbeEnabled`。
 
 ## 版本
 

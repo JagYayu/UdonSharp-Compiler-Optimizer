@@ -42,8 +42,8 @@ namespace UdonSharp.Compiler
         public MonoScript programScript;
         public BindContext binding;
         public string assembly;
-        internal bool dshSkipped; // DSH_OPT
-        internal bool dshHasProgram; // DSH_OPT
+        internal bool incrementalSkipped; // U#_OPT
+        internal bool hasSerializedProgram; // U#_OPT
     }
     
     internal class CompilationContext
@@ -94,9 +94,9 @@ namespace UdonSharp.Compiler
         
         public ModuleBinding[] ModuleBindings { get; private set; }
 
-        internal readonly Dictionary<string, string> DshFingerprints = new Dictionary<string, string>(); // DSH_OPT
-        internal HashSet<string> DshCurrentPrograms; // DSH_OPT
-        internal int DshSkippedCount; // DSH_OPT
+        internal readonly Dictionary<string, string> SourceFingerprints = new Dictionary<string, string>(); // U#_OPT
+        internal HashSet<string> IncrementalPrograms; // U#_OPT
+        internal int IncrementalSkippedCount; // U#_OPT
         
         private ConcurrentDictionary<ITypeSymbol, TypeSymbol> _typeSymbolLookup = new ConcurrentDictionary<ITypeSymbol, TypeSymbol>();
 

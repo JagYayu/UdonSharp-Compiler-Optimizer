@@ -26,6 +26,6 @@ the recommended installation method.
 ## This repository's own code
 
 The install scripts, documentation and the incremental-compile implementation
-added by this project (`dist/.../Editor/Compiler/DshIncremental.cs` and the
-`DSH_OPT` marked hunks) are provided under the WTFPL (Do What The Fuck You Want
+added by this project (`dist/.../Editor/Compiler/UdonSharpIncrementalCache.cs` and the
+`U#_OPT` marked hunks) are provided under the WTFPL (Do What The Fuck You Want
 To Public License), see `LICENSE`.

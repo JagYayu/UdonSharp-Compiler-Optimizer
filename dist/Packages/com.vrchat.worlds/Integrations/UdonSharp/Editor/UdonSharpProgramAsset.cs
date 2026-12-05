@@ -295,7 +295,7 @@ namespace UdonSharp
             if (!forceCompile && !IsAnyScriptDirty())
                 return;
 
-            UdonSharpCompilerV1.Compile(new UdonSharpCompileOptions() { IsEditorBuild = editorBuild, DshForceFullRecompile = forceCompile || !UdonSharpEditor.UdonSharpSettings.GetOrCreateSettings().dshEnableIncrementalCompile }); // DSH_OPT
+            UdonSharpCompilerV1.Compile(new UdonSharpCompileOptions() { IsEditorBuild = editorBuild, IncrementalForceFullRecompile = forceCompile || !UdonSharpEditor.UdonSharpSettings.GetOrCreateSettings().enableIncrementalCompile }); // U#_OPT
         }
 
         private static UdonSharpProgramAsset[] _programAssetCache;

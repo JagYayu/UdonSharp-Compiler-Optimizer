@@ -5,7 +5,7 @@ This repository contains two parts:
 1. This project's own code — the install script (scripts/), the documentation
    (README.md, README_ZnCn.md, NOTICE.md, CHANGELOG.md), and the
    incremental-compile implementation added by this project
-   (Editor/Compiler/DshIncremental.cs and the hunks marked DSH_OPT) — is
+   (Editor/Compiler/UdonSharpIncrementalCache.cs and the hunks marked U#_OPT) — is
    released under the DO WHAT THE FUCK YOU WANT TO PUBLIC LICENSE (WTFPL),
    reproduced below.
 

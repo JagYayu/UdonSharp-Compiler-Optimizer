@@ -10,20 +10,21 @@ using UnityEngine;
 namespace UdonSharp.Compiler
 {
     /// <summary>
-    /// DSH_OPT: Dependency aware per-program incremental compile cache.
+    /// U#_OPT: Dependency aware per-program incremental compile cache.
     ///
     /// Every program records which user types appear in its emitted Udon assembly ("# Calling" comments
     /// and extern symbol names). A program is only re-bound/re-emitted when the file declaring the
     /// program changed, a file declaring one of those referenced types changed, a new file appeared or
     /// a file was deleted (the last two fall back to a conservative full rebuild).
     /// </summary>
-    internal static class DshIncremental
+    internal static class UdonSharpIncrementalCache
     {
-        /// <summary>DSH_OPT: set to true to log per phase/program timings while profiling a compile.</summary>
+        /// <summary>U#_OPT: set to true to log per phase/program timings while profiling a compile.</summary>
         internal static readonly bool ProbeEnabled = false;
 
-        private const int CacheVersion = 4;
-        private const string CachePath = "Library/UdonSharpCache/DSHIncremental.json";
+        private const int CacheVersion = 5;
+        private const string CachePath = "Library/UdonSharpCache/UdonSharpIncrementalCache.json";
+        private const string LegacyCachePath = "Library/UdonSharpCache/DSHIncremental.json";
 
         [Serializable]
         private class FileEntry
@@ -62,6 +63,12 @@ namespace UdonSharp.Compiler
 
             try
             {
+                if (!File.Exists(CachePath) && File.Exists(LegacyCachePath))
+                {
+                    File.Move(LegacyCachePath, CachePath);
+                    Debug.Log("[U# Optimizer] migrated incremental cache: " + LegacyCachePath + " -> " + CachePath);
+                }
+
                 if (!File.Exists(CachePath))
                     return;
 
@@ -89,7 +96,7 @@ namespace UdonSharp.Compiler
             }
             catch (Exception e)
             {
-                Debug.LogWarning("[DSH] incremental cache load failed: " + e.Message);
+                Debug.LogWarning("[U# Optimizer] incremental cache load failed: " + e.Message);
             }
         }
 
@@ -229,9 +236,17 @@ namespace UdonSharp.Compiler
                 if (paren > callIdx && paren < lineEnd)
                 {
                     int nameStart = callIdx + callPrefix.Length;
-                    int lastDot = uasm.LastIndexOf('.', paren - 1, paren - nameStart);
-                    if (lastDot > nameStart)
-                        AddName(names, uasm.Substring(nameStart, lastDot - nameStart));
+                    int signatureEnd = paren;
+                    int genericStart = uasm.IndexOf('<', nameStart, paren - nameStart);
+                    if (genericStart >= 0)
+                        signatureEnd = genericStart;
+
+                    if (signatureEnd > nameStart)
+                    {
+                        int lastDot = uasm.LastIndexOf('.', signatureEnd - 1, signatureEnd - nameStart);
+                        if (lastDot > nameStart)
+                            AddName(names, uasm.Substring(nameStart, lastDot - nameStart));
+                    }
                 }
 
                 callIdx = uasm.IndexOf(callPrefix, lineEnd, StringComparison.Ordinal);
@@ -246,7 +261,7 @@ namespace UdonSharp.Compiler
         {
             Load();
 
-            bool force = context.Options.DshForceFullRecompile;
+            bool force = context.Options.IncrementalForceFullRecompile;
             ModuleBinding[] modules = context.ModuleBindings ?? new ModuleBinding[0];
 
             HashSet<string> currentFiles = new HashSet<string>();
@@ -260,7 +275,7 @@ namespace UdonSharp.Compiler
                 string path = GetKey(module);
                 string hash = HashText(module.sourceText);
                 currentFiles.Add(path);
-                context.DshFingerprints[path] = hash;
+                context.SourceFingerprints[path] = hash;
 
                 if (!_storedFiles.TryGetValue(path, out string storedHash) || storedHash != hash)
                     changedModules.Add(module);
@@ -287,7 +302,7 @@ namespace UdonSharp.Compiler
                 string key = GetKey(binding.Item2);
                 currentPrograms.Add(key);
 
-                bool dirty = forceAll || !binding.Item2.dshHasProgram;
+                bool dirty = forceAll || !binding.Item2.hasSerializedProgram;
 
                 if (!dirty)
                 {
@@ -324,12 +339,12 @@ namespace UdonSharp.Compiler
                     toCompile.Add(binding);
                 else
                 {
-                    binding.Item2.dshSkipped = true;
-                    context.DshSkippedCount++;
+                    binding.Item2.incrementalSkipped = true;
+                    context.IncrementalSkippedCount++;
                 }
             }
 
-            context.DshCurrentPrograms = currentPrograms;
+            context.IncrementalPrograms = currentPrograms;
 
             return toCompile.ToArray();
         }
@@ -348,13 +363,13 @@ namespace UdonSharp.Compiler
                 programs[GetKey(module)] = HarvestDeps(module.assembly);
             }
 
-            if (context.DshCurrentPrograms != null)
+            if (context.IncrementalPrograms != null)
             {
                 List<string> stale = new List<string>();
 
                 foreach (string path in programs.Keys)
                 {
-                    if (!context.DshCurrentPrograms.Contains(path))
+                    if (!context.IncrementalPrograms.Contains(path))
                         stale.Add(path);
                 }
 
@@ -368,7 +383,7 @@ namespace UdonSharp.Compiler
 
                 Store store = new Store { version = CacheVersion };
 
-                foreach (KeyValuePair<string, string> pair in context.DshFingerprints)
+                foreach (KeyValuePair<string, string> pair in context.SourceFingerprints)
                     store.files.Add(new FileEntry { path = pair.Key, hash = pair.Value });
 
                 foreach (KeyValuePair<string, string> pair in programs)
@@ -376,13 +391,50 @@ namespace UdonSharp.Compiler
 
                 File.WriteAllText(CachePath, JsonUtility.ToJson(store));
 
+                if (File.Exists(LegacyCachePath))
+                    File.Delete(LegacyCachePath);
+
                 _loaded = true;
-                _storedFiles = new Dictionary<string, string>(context.DshFingerprints);
+                _storedFiles = new Dictionary<string, string>(context.SourceFingerprints);
                 _storedPrograms = programs;
             }
             catch (Exception e)
             {
-                Debug.LogWarning("[DSH] incremental cache save failed: " + e.Message);
+                Debug.LogWarning("[U# Optimizer] incremental cache save failed: " + e.Message);
+            }
+        }
+
+        /// <summary>U#_OPT: deletes the incremental cache so the next compile starts from a clean state.</summary>
+        public static void ClearCache()
+        {
+            _loaded = false;
+            _storedFiles = null;
+            _storedPrograms = null;
+
+            try
+            {
+                bool deleted = false;
+
+                if (File.Exists(CachePath))
+                {
+                    File.Delete(CachePath);
+                    deleted = true;
+                }
+
+                if (File.Exists(LegacyCachePath))
+                {
+                    File.Delete(LegacyCachePath);
+                    deleted = true;
+                }
+
+                if (deleted)
+                    Debug.Log("[U# Optimizer] cleared incremental cache: " + CachePath);
+                else
+                    Debug.Log("[U# Optimizer] incremental cache is already empty: " + CachePath);
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning("[U# Optimizer] incremental cache clear failed: " + e.Message);
             }
         }
     }

@@ -3,9 +3,11 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using UdonSharp.Compiler;
 using UdonSharp.Updater;
 using UnityEditor;
 using UnityEngine;
+using UnityEngine.Serialization;
 
 namespace UdonSharpEditor
 {
@@ -73,8 +75,9 @@ public class <TemplateClassName> : UdonSharpBehaviour
 
         public bool shouldForceCompile = false;
 
-        // DSH_OPT: incremental compile - only recompile programs whose sources or dependencies changed.
-        public bool dshEnableIncrementalCompile = true;
+        // U#_OPT: incremental compile - only recompile programs whose sources or dependencies changed.
+        [FormerlySerializedAs("dshEnableIncrementalCompile")]
+        public bool enableIncrementalCompile = true;
 
         // Log watcher
         public LogWatcherMode watcherMode = LogWatcherMode.Disabled;
@@ -201,7 +204,7 @@ public class <TemplateClassName> : UdonSharpBehaviour
         private static readonly GUIContent _includeInlineCodeLabel = new GUIContent("Inline code", "Include C# inline in generated assembly");
         private static readonly GUIContent _listenForVrcExceptionsLabel = new GUIContent("Listen for client exceptions", "Listens for exceptions from Udon and tries to match them to scripts in the project");
         private static readonly GUIContent _scanningBlackListLabel = new GUIContent("Scanning blacklist", "Directories to not watch for source code changes and not include in class lookups");
-        private static readonly GUIContent _dshIncrementalCompileLabel = new GUIContent("Incremental compile (DSH)", "Only recompile the U# programs whose source files (or dependencies) changed since the last successful compile. Disable to always compile all programs.");
+        private static readonly GUIContent _incrementalCompileLabel = new GUIContent("Incremental compile (U# Optimizer)", "Only recompile the U# programs whose source files (or dependencies) changed since the last successful compile. Disable to always compile all programs.");
         private static readonly GUIContent _forceCompileLabel = new GUIContent("Force compile on upload", "Forces Unity to synchronously compile scripts when a world build is started. Unity will complain and throw errors, but it seems to work. This is a less intrusive way to prevent Unity from corrupting assemblies on upload.");
         private static readonly GUIContent _outputLogWatcherModeLabel = new GUIContent("Output log watch mode", "The log watcher will read log messages from the VRC log and forward them to the editor's console. Prefix mode will only show messages with a given prefix string.");
         private static readonly GUIContent _prefixArrayLabel = new GUIContent("Prefixes", "The list of prefixes that the log watcher will forward to the editor from in-game");
@@ -272,11 +275,16 @@ Disabling this setting will make the UNITY_EDITOR define not work as expected an
 
                     EditorGUILayout.PropertyField(settingsObject.FindProperty(nameof(UdonSharpSettings.scanningDirectoryBlacklist)), _scanningBlackListLabel, true);
 
-                    EditorGUILayout.PropertyField(settingsObject.FindProperty(nameof(UdonSharpSettings.dshEnableIncrementalCompile)), _dshIncrementalCompileLabel);
+                    EditorGUILayout.PropertyField(settingsObject.FindProperty(nameof(UdonSharpSettings.enableIncrementalCompile)), _incrementalCompileLabel);
 
-                    if (!settings.dshEnableIncrementalCompile)
+                    if (!settings.enableIncrementalCompile)
                     {
                         EditorGUILayout.HelpBox("Incremental compile is disabled: every compile recompiles all U# programs. Enable it to skip programs unaffected by the last source changes.", MessageType.Info);
+                    }
+
+                    if (GUILayout.Button(new GUIContent("Clear U# Optimizer cache", "Delete Library/UdonSharpCache/UdonSharpIncrementalCache.json. The next compile rebuilds every program.")))
+                    {
+                        UdonSharpIncrementalCache.ClearCache();
                     }
 
                     EditorGUILayout.Space();

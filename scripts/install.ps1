@@ -31,11 +31,16 @@ $expectedVersion = '3.10.6'
 $files = @(
     'Editor\Compiler\Emit\ValueTable.cs',
     'Editor\Compiler\Assembly\AssemblyModule.cs',
-    'Editor\Compiler\DshIncremental.cs',
+    'Editor\Compiler\UdonSharpIncrementalCache.cs',
     'Editor\Compiler\UdonSharpCompilerV1.cs',
     'Editor\Compiler\CompilationContext.cs',
     'Editor\UdonSharpProgramAsset.cs',
     'Editor\Editors\UdonSharpSettings.cs'
+)
+
+$legacyFiles = @(
+    'Editor\Compiler\DshIncremental.cs',
+    'Editor\Compiler\DshIncremental.cs.meta'
 )
 
 Write-Host ''
@@ -92,8 +97,16 @@ if ($Revert) {
         }
     }
 
+    foreach ($legacyFile in $legacyFiles) {
+        $legacyPath = Join-Path $targetRoot $legacyFile
+        if (Test-Path $legacyPath) {
+            Remove-Item -LiteralPath $legacyPath -Force
+            Write-Host "  removed  $legacyFile" -ForegroundColor DarkGray
+        }
+    }
+
     Write-Host ''
-    Write-Host 'Done. Reopen Unity - the Incremental compile (DSH) toggle will disappear.' -ForegroundColor Green
+    Write-Host 'Done. Reopen Unity - the U# Optimizer settings will disappear.' -ForegroundColor Green
     return
 }
 
@@ -120,9 +133,17 @@ foreach ($file in $files) {
     Write-Host "  patched  $file"
 }
 
+foreach ($legacyFile in $legacyFiles) {
+    $legacyPath = Join-Path $targetRoot $legacyFile
+    if (Test-Path $legacyPath) {
+        Remove-Item -LiteralPath $legacyPath -Force
+        Write-Host "  removed  $legacyFile" -ForegroundColor DarkGray
+    }
+}
+
 # remember where the backup is, for -Revert
 New-Item -ItemType Directory -Path $backup -Force | Out-Null
 Write-Host ''
 Write-Host "Backup written to: $backup" -ForegroundColor DarkGray
 Write-Host 'Done. Open Unity, let it recompile, then check' -ForegroundColor Green
-Write-Host 'Project Settings -> Udon Sharp -> Compiler -> "Incremental compile (DSH)".' -ForegroundColor Green
+Write-Host 'Project Settings -> Udon Sharp -> Compiler -> "Incremental compile (U# Optimizer)".' -ForegroundColor Green

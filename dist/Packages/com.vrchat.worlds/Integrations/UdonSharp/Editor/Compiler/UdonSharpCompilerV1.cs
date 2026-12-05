@@ -43,7 +43,7 @@ namespace UdonSharp.Compiler
         // public bool BuildDebugInfo { get; set; } = true;
         public bool DisableLogging { get; set; } = false;
         public bool ConcurrentBuild { get; set; } = true;
-        public bool DshForceFullRecompile { get; set; } = false; // DSH_OPT
+        public bool IncrementalForceFullRecompile { get; set; } = false; // U#_OPT
         public BuildTarget CurrentBuildTarget { get; set; } = BuildTarget.NoTarget;
     }
     
@@ -177,7 +177,7 @@ namespace UdonSharp.Compiler
                 if (rootBinding.programAsset == null) 
                     continue;
                 
-                if (rootBinding.assembly == null) // DSH_OPT: unchanged program skipped by incremental compiler
+                if (rootBinding.assembly == null) // U#_OPT: unchanged program skipped by incremental compiler
                     continue;
                 
                 rootBinding.programAsset.ApplyProgram();
@@ -204,12 +204,12 @@ namespace UdonSharp.Compiler
                 ? UdonSharpEditorCache.DebugInfoType.Editor
                 : UdonSharpEditorCache.DebugInfoType.Client;
             
-            DshIncremental.Commit(CurrentJob.Context); // DSH_OPT: remember fingerprints of compiled programs
+            UdonSharpIncrementalCache.Commit(CurrentJob.Context); // U#_OPT: remember fingerprints of compiled programs
 
-            int skippedCount = CurrentJob.Context.DshSkippedCount; // DSH_OPT
+            int skippedCount = CurrentJob.Context.IncrementalSkippedCount; // U#_OPT
             int scriptCount = CurrentJob.Context.ModuleBindings.Count(e => e.programAsset != null) - skippedCount;
-            if (skippedCount > 0) // DSH_OPT
-                UdonSharpUtils.Log($"[DSH] incremental: {skippedCount} unchanged programs reused from cache");
+            if (skippedCount > 0) // U#_OPT
+                UdonSharpUtils.Log($"[U# Optimizer] incremental: {skippedCount} unchanged programs reused from cache");
 
             UdonSharpUtils.Log($"Compile of {scriptCount} script{(scriptCount != 1 ? "s" : "")} finished in {CurrentJob.CompileTimer.Elapsed:mm\\:ss\\.fff}");
             
@@ -244,7 +244,7 @@ namespace UdonSharp.Compiler
 
         private static void PrintStageTime(string stageName, Stopwatch stopwatch)
         {
-            if (!DshIncremental.ProbeEnabled) // DSH_OPT
+            if (!UdonSharpIncrementalCache.ProbeEnabled) // U#_OPT
                 return;
 
             Debug.Log($"[U# PROBE] {stageName}: {stopwatch.Elapsed.TotalMilliseconds:0.0}ms");
@@ -269,7 +269,7 @@ namespace UdonSharp.Compiler
         {
             public UdonSharpProgramAsset programAsset;
             public Type scriptClass;
-            public bool dshHasProgram; // DSH_OPT
+            public bool hasSerializedProgram; // U#_OPT
         }
 
         [PublicAPI]
@@ -324,10 +324,10 @@ namespace UdonSharp.Compiler
                 if (hasError)
                     continue;
                 
-                bool dshHasProgram = false; // DSH_OPT
-                try { dshHasProgram = udonSharpProgram.SerializedProgramAsset != null && !string.IsNullOrEmpty(AssetDatabase.GetAssetPath(udonSharpProgram.SerializedProgramAsset)); } catch { }
+                bool hasSerializedProgram = false; // U#_OPT
+                try { hasSerializedProgram = udonSharpProgram.SerializedProgramAsset != null && !string.IsNullOrEmpty(AssetDatabase.GetAssetPath(udonSharpProgram.SerializedProgramAsset)); } catch { }
 
-                rootProgramLookup.Add(assetPath.Replace('\\', '/'), new ProgramAssetInfo() { programAsset = udonSharpProgram ? udonSharpProgram : null, scriptClass = udonSharpProgram != null ? udonSharpProgram.GetClass() : null, dshHasProgram = dshHasProgram });
+                rootProgramLookup.Add(assetPath.Replace('\\', '/'), new ProgramAssetInfo() { programAsset = udonSharpProgram ? udonSharpProgram : null, scriptClass = udonSharpProgram != null ? udonSharpProgram.GetClass() : null, hasSerializedProgram = hasSerializedProgram });
             }
 
             if (hasError)
@@ -457,7 +457,7 @@ namespace UdonSharp.Compiler
                     treeBinding.programClass = info.scriptClass;
                     // ReSharper disable once Unity.NoNullPropagation
                     treeBinding.programScript = treeBinding?.programAsset?.sourceCsScript;
-                    treeBinding.dshHasProgram = info.dshHasProgram; // DSH_OPT
+                    treeBinding.hasSerializedProgram = info.hasSerializedProgram; // U#_OPT
                     
                     rootTrees.Add(treeBinding);
                 }
@@ -490,7 +490,7 @@ namespace UdonSharp.Compiler
                 if (emitResult.Success)
                 {
                     builtAssembly = memoryStream.ToArray();
-                    if (DshIncremental.ProbeEnabled) // DSH_OPT
+                    if (UdonSharpIncrementalCache.ProbeEnabled) // U#_OPT
                         Debug.Log($"[U# PROBE] roslyn assembly bytes={builtAssembly.Length}");
                 }
                 else
@@ -594,10 +594,10 @@ namespace UdonSharp.Compiler
 
             (INamedTypeSymbol, ModuleBinding)[] rootTypes = rootUdonSharpTypes.ToArray();
 
-            // DSH_OPT: incremental compile, only programs whose inputs changed are bound/emitted
-            (INamedTypeSymbol, ModuleBinding)[] rootTypesToCompile = DshIncremental.Filter(rootTypes, compilationContext);
+            // U#_OPT: incremental compile, only programs whose inputs changed are bound/emitted
+            (INamedTypeSymbol, ModuleBinding)[] rootTypesToCompile = UdonSharpIncrementalCache.Filter(rootTypes, compilationContext);
             if (rootTypesToCompile.Length < rootTypes.Length)
-                UdonSharpUtils.Log($"[DSH] incremental: compiling {rootTypesToCompile.Length}/{rootTypes.Length} programs, {rootTypes.Length - rootTypesToCompile.Length} unchanged skipped");
+                UdonSharpUtils.Log($"[U# Optimizer] incremental: compiling {rootTypesToCompile.Length}/{rootTypes.Length} programs, {rootTypes.Length - rootTypesToCompile.Length} unchanged skipped");
             if (rootTypesToCompile.Length == 0)
                 return;
 
@@ -764,8 +764,8 @@ namespace UdonSharp.Compiler
                 EmitContext moduleEmitContext = new EmitContext(assemblyModule, rootTypeSymbol);
 
                 string typeName = TypeSymbol.GetFullTypeName(rootTypeSymbol);
-                Stopwatch dshProgramSw = Stopwatch.StartNew(); // DSH_PROBE
-                long dshEmitMs = -1; // DSH_PROBE
+                Stopwatch probeProgramSw = Stopwatch.StartNew(); // U#_PROBE
+                long probeEmitMs = -1; // U#_PROBE
 
                 long typeID = UdonSharpInternalUtility.GetTypeID(typeName);
                 
@@ -797,7 +797,7 @@ namespace UdonSharp.Compiler
                 try
                 {
                     moduleEmitContext.Emit();
-                    dshEmitMs = dshProgramSw.ElapsedMilliseconds; // DSH_PROBE
+                    probeEmitMs = probeProgramSw.ElapsedMilliseconds; // U#_PROBE
                 }
                 catch (CompilerException e)
                 {
@@ -861,8 +861,8 @@ namespace UdonSharp.Compiler
                     compilationContext.AddDiagnostic(DiagnosticSeverity.Error, moduleEmitContext.CurrentNode, e.ToString());
                 }
 
-                if (DshIncremental.ProbeEnabled && dshProgramSw.ElapsedMilliseconds > 500) // DSH_OPT
-                    Debug.Log($"[U# PROBE] program {typeName}: emit={dshEmitMs}ms total={dshProgramSw.ElapsedMilliseconds}ms");
+                if (UdonSharpIncrementalCache.ProbeEnabled && probeProgramSw.ElapsedMilliseconds > 500) // U#_OPT
+                    Debug.Log($"[U# PROBE] program {typeName}: emit={probeEmitMs}ms total={probeProgramSw.ElapsedMilliseconds}ms");
             }
         #if !SINGLE_THREAD_BUILD
             );
@@ -950,16 +950,16 @@ namespace UdonSharp.Compiler
         {
             INamedTypeSymbol rootTypeSymbol = binding.Item1;
             ModuleBinding rootBinding = binding.Item2;
-            Stopwatch dshSw = Stopwatch.StartNew(); // DSH_PROBE
+            Stopwatch probeSw = Stopwatch.StartNew(); // U#_PROBE
             List<Value> assemblyValues = rootBinding.assemblyModule.RootTable.GetAllUniqueChildValues();
-            long dshA = dshSw.ElapsedMilliseconds; // DSH_PROBE
+            long probeA = probeSw.ElapsedMilliseconds; // U#_PROBE
             string generatedUasm = rootBinding.assemblyModule.BuildUasmStr();
-            long dshB = dshSw.ElapsedMilliseconds; // DSH_PROBE
-            uint dshHeapSize = rootBinding.assemblyModule.GetHeapSize(); // DSH_PROBE
-            long dshC = dshSw.ElapsedMilliseconds; // DSH_PROBE
+            long probeB = probeSw.ElapsedMilliseconds; // U#_PROBE
+            uint probeHeapSize = rootBinding.assemblyModule.GetHeapSize(); // U#_PROBE
+            long probeC = probeSw.ElapsedMilliseconds; // U#_PROBE
 
-            rootBinding.programAsset.AssembleCsProgram(generatedUasm, dshHeapSize);
-            long dshD = dshSw.ElapsedMilliseconds; // DSH_PROBE
+            rootBinding.programAsset.AssembleCsProgram(generatedUasm, probeHeapSize);
+            long probeD = probeSw.ElapsedMilliseconds; // U#_PROBE
             rootBinding.programAsset.SetUdonAssembly("");
             rootBinding.programAsset.SetNetworkCallingMetadata(CollectNetworkMetadataFromAttributes(compilationContext, moduleEmitContext));
 
@@ -1038,8 +1038,8 @@ namespace UdonSharp.Compiler
                 rootBinding.assembly = generatedUasm;
             }
 
-            if (DshIncremental.ProbeEnabled && dshSw.ElapsedMilliseconds > 500) // DSH_OPT
-                Debug.Log($"[U# PROBE] assemble {typeName}: values={dshA}ms uasm={dshB - dshA}ms({generatedUasm.Length}ch) heapSize={dshC - dshB}ms asm={dshD - dshC}ms rest={dshSw.ElapsedMilliseconds - dshD}ms");
+            if (UdonSharpIncrementalCache.ProbeEnabled && probeSw.ElapsedMilliseconds > 500) // U#_OPT
+                Debug.Log($"[U# PROBE] assemble {typeName}: values={probeA}ms uasm={probeB - probeA}ms({generatedUasm.Length}ch) heapSize={probeC - probeB}ms asm={probeD - probeC}ms rest={probeSw.ElapsedMilliseconds - probeD}ms");
         }
 
         private static NetworkCallingEntrypointMetadata[] CollectNetworkMetadataFromAttributes(CompilationContext context, EmitContext moduleEmitContext)

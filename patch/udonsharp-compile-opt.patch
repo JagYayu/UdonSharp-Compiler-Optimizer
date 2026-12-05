@@ -1,5 +1,5 @@
 diff --git a/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/Assembly/AssemblyModule.cs b/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/Assembly/AssemblyModule.cs
-index 9ef29ad..fe09620 100644
+index 9ef29ad..0d615b4 100644
 --- a/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/Assembly/AssemblyModule.cs
 +++ b/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/Assembly/AssemblyModule.cs
 @@ -1,4 +1,4 @@
@@ -13,12 +13,12 @@ index 9ef29ad..fe09620 100644
          public string BuildUasmStr()
          {
 -            StringBuilder uasmBuilder = new StringBuilder();
-+            StringBuilder uasmBuilder = new StringBuilder(_instructions.Count * 48 + 4096); // DSH_OPT: preallocate to avoid repeated 41MB buffer growth
++            StringBuilder uasmBuilder = new StringBuilder(_instructions.Count * 48 + 4096); // U#_OPT: preallocate to avoid repeated 41MB buffer growth
              
              BuildDataBlock(uasmBuilder);
              BuildInstructionUasm(uasmBuilder);
 diff --git a/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/CompilationContext.cs b/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/CompilationContext.cs
-index 3ae329a..ba6b246 100644
+index 3ae329a..7b43dee 100644
 --- a/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/CompilationContext.cs
 +++ b/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/CompilationContext.cs
 @@ -1,4 +1,4 @@
@@ -31,8 +31,8 @@ index 3ae329a..ba6b246 100644
          public MonoScript programScript;
          public BindContext binding;
          public string assembly;
-+        internal bool dshSkipped; // DSH_OPT
-+        internal bool dshHasProgram; // DSH_OPT
++        internal bool incrementalSkipped; // U#_OPT
++        internal bool hasSerializedProgram; // U#_OPT
      }
      
      internal class CompilationContext
@@ -41,18 +41,397 @@ index 3ae329a..ba6b246 100644
          
          public ModuleBinding[] ModuleBindings { get; private set; }
 +
-+        internal readonly Dictionary<string, string> DshFingerprints = new Dictionary<string, string>(); // DSH_OPT
-+        internal HashSet<string> DshCurrentPrograms; // DSH_OPT
-+        internal int DshSkippedCount; // DSH_OPT
++        internal readonly Dictionary<string, string> SourceFingerprints = new Dictionary<string, string>(); // U#_OPT
++        internal HashSet<string> IncrementalPrograms; // U#_OPT
++        internal int IncrementalSkippedCount; // U#_OPT
          
          private ConcurrentDictionary<ITypeSymbol, TypeSymbol> _typeSymbolLookup = new ConcurrentDictionary<ITypeSymbol, TypeSymbol>();
  
-diff --git a/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/DshIncremental.cs b/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/DshIncremental.cs
+diff --git a/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/Emit/ValueTable.cs b/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/Emit/ValueTable.cs
+index 3e6102f..6ac7f09 100644
+--- a/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/Emit/ValueTable.cs
++++ b/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/Emit/ValueTable.cs
+@@ -1,4 +1,4 @@
+-﻿
++
+ using System;
+ using System.Collections.Generic;
+ using UdonSharp.Compiler.Assembly;
+@@ -43,13 +43,52 @@ namespace UdonSharp.Compiler.Emit
+ 
+         private HashSet<string> _nameCollisionCheckSet;
+ 
++        // U#_OPT: values that DirtyAllValues can dirty; constants/locals/internals are always skipped there
++        private List<Value> _dirtyableValues;
++
++        // U#_OPT: memoized constant lookup instead of a linear scan over every global value
++        private Dictionary<ConstantLookupKey, Value> _constantValueCache;
++
++        private struct ConstantLookupKey : IEquatable<ConstantLookupKey>
++        {
++            private readonly TypeSymbol _type;
++            private readonly object _value;
++            private readonly bool _isNull;
++
++            public ConstantLookupKey(TypeSymbol type, object value)
++            {
++                _type = type;
++                _value = value;
++                _isNull = value == null;
++            }
++
++            public bool Equals(ConstantLookupKey other)
++            {
++                if (!ReferenceEquals(_type, other._type) || _isNull != other._isNull)
++                    return false;
++
++                return _isNull || _value.Equals(other._value);
++            }
++
++            public override bool Equals(object obj)
++            {
++                return obj is ConstantLookupKey other && Equals(other);
++            }
++
++            public override int GetHashCode()
++            {
++                int hash = System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(_type);
++                return _isNull ? hash : (hash * 397) ^ _value.GetHashCode();
++            }
++        }
++
+         public List<Value> Values => _values ?? new List<Value>();
+ 
+         public ValueTable(AssemblyModule module, ValueTable parent)
+         {
+             Module = module;
+             ParentTable = parent;
+-            _nameCollisionCheckSet = ParentTable != null ? new HashSet<string>(ParentTable._nameCollisionCheckSet) : new HashSet<string>();
++            _nameCollisionCheckSet = new HashSet<string>(); // U#_OPT: chain lookup in NamesContain instead of copying the parent set
+         }
+ 
+         private bool _initialized;
+@@ -60,10 +99,7 @@ namespace UdonSharp.Compiler.Emit
+                 _childTables = new List<ValueTable>();
+                 _values = new List<Value>();
+ 
+-                if (ParentTable != null)
+-                    _uniqueIDTracker = new Dictionary<string, int>(ParentTable._uniqueIDTracker);
+-                else
+-                    _uniqueIDTracker = new Dictionary<string, int>();
++                _uniqueIDTracker = new Dictionary<string, int>(); // U#_OPT: chain lookup in TryGetCounter instead of copying the parent dictionary
+ 
+                 _userValues = new Dictionary<Symbol, Value>();
+ 
+@@ -84,6 +120,20 @@ namespace UdonSharp.Compiler.Emit
+ 
+         public Value GetConstantValue(TypeSymbol type, object value, string debugName = null)
+         {
++            Dictionary<ConstantLookupKey, Value> cache = GlobalTable._constantValueCache; // U#_OPT
++            if (cache == null)
++            {
++                cache = new Dictionary<ConstantLookupKey, Value>();
++                GlobalTable._constantValueCache = cache;
++            }
++
++            ConstantLookupKey key = new ConstantLookupKey(type, value);
++            Value foundValue;
++
++            if (cache.TryGetValue(key, out foundValue))
++                return foundValue;
++
++            // U#_OPT: fallback for values whose hash/equals do not round-trip consistently
+             foreach (Value globalValue in GlobalTable._values)
+             {
+                 if ((globalValue.Flags & Value.ValueFlags.Constant) != 0 &&
+@@ -91,6 +141,7 @@ namespace UdonSharp.Compiler.Emit
+                     ((value == null && globalValue.DefaultValue == null) ||
+                      (globalValue.DefaultValue != null && globalValue.DefaultValue.Equals(value))))
+                 {
++                    cache[key] = globalValue;
+                     return globalValue;
+                 }
+             }
+@@ -98,6 +149,7 @@ namespace UdonSharp.Compiler.Emit
+             Value constVal = GlobalTable.CreateValueInternal(type, null, Value.ValueFlags.Constant, debugName);
+ 
+             constVal.DefaultValue = value;
++            cache[key] = constVal; // U#_OPT
+ 
+             return constVal;
+         }
+@@ -182,6 +234,31 @@ namespace UdonSharp.Compiler.Emit
+             return newValue;
+         }
+ 
++        // U#_OPT: walk the parent chain instead of copying the whole name set into every child table
++        private bool NamesContain(string name)
++        {
++            for (ValueTable table = this; table != null; table = table.ParentTable)
++            {
++                if (table._nameCollisionCheckSet != null && table._nameCollisionCheckSet.Contains(name))
++                    return true;
++            }
++
++            return false;
++        }
++
++        // U#_OPT: walk the parent chain instead of copying the whole counter dictionary into every child table
++        private bool TryGetCounter(string name, out int counter)
++        {
++            for (ValueTable table = this; table != null; table = table.ParentTable)
++            {
++                if (table._uniqueIDTracker != null && table._uniqueIDTracker.TryGetValue(name, out counter))
++                    return true;
++            }
++
++            counter = 0;
++            return false;
++        }
++
+         private string GetUniqueValueName(TypeSymbol type, Value.ValueFlags flags, string symbolName)
+         {
+             string uniqueName;
+@@ -225,7 +302,7 @@ namespace UdonSharp.Compiler.Emit
+                 
+                 string valueName = $"__{namePrefix}{(symbolName != null ? $"{symbolName}_" : "")}{type.UdonType.ExternSignature}";
+ 
+-                if (!_uniqueIDTracker.TryGetValue(valueName, out int counter))
++                if (!TryGetCounter(valueName, out int counter)) // U#_OPT
+                 {
+                     _uniqueIDTracker.Add(valueName, 0);
+                 }
+@@ -235,7 +312,7 @@ namespace UdonSharp.Compiler.Emit
+                 _uniqueIDTracker[valueName] = counter + 1;
+             }
+ 
+-            if (_nameCollisionCheckSet.Contains(uniqueName))
++            if (NamesContain(uniqueName)) // U#_OPT
+                 throw new InvalidOperationException($"Cannot allocate a symbol with the same name twice: {uniqueName}");
+ 
+             _nameCollisionCheckSet.Add(uniqueName);
+@@ -254,6 +331,15 @@ namespace UdonSharp.Compiler.Emit
+             
+             _values.Add(newVal);
+ 
++            // U#_OPT: keep a compact list of the values DirtyAllValues would not skip
++            if ((flags & (Value.ValueFlags.Constant | Value.ValueFlags.Local | Value.ValueFlags.Internal | Value.ValueFlags.InternalGlobal)) == 0)
++            {
++                if (_dirtyableValues == null)
++                    _dirtyableValues = new List<Value>();
++
++                _dirtyableValues.Add(newVal);
++            }
++
+             return newVal;
+         }
+ 
+@@ -337,17 +423,13 @@ namespace UdonSharp.Compiler.Emit
+ 
+             while (currentTable != null)
+             {
+-                if (currentTable._values != null)
+-                {
+-                    Value[] iterationArray = currentTable._values.ToArray(); // Needed since dirtying can modify the _values list
+-                    
+-                    foreach (Value val in iterationArray)
+-                    {
+-                        if (val.IsConstant || val.IsLocal || val.IsInternal)
+-                            continue;
++                List<Value> dirtyableValues = currentTable._dirtyableValues; // U#_OPT: skip constants/locals/internals entirely
+ 
+-                        val.MarkDirty();
+-                    }
++                if (dirtyableValues != null)
++                {
++                    int count = dirtyableValues.Count; // dirtying does not add values; keep the old ToArray() snapshot semantics
++                    for (int i = 0; i < count; i++)
++                        dirtyableValues[i].MarkDirty();
+                 }
+ 
+                 currentTable = currentTable.ParentTable;
+diff --git a/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/UdonSharpCompilerV1.cs b/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/UdonSharpCompilerV1.cs
+index 6552c3d..7df39e5 100644
+--- a/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/UdonSharpCompilerV1.cs
++++ b/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/UdonSharpCompilerV1.cs
+@@ -1,4 +1,4 @@
+-﻿
++
+ // #define SINGLE_THREAD_BUILD
+ 
+ using System;
+@@ -43,6 +43,7 @@ namespace UdonSharp.Compiler
+         // public bool BuildDebugInfo { get; set; } = true;
+         public bool DisableLogging { get; set; } = false;
+         public bool ConcurrentBuild { get; set; } = true;
++        public bool IncrementalForceFullRecompile { get; set; } = false; // U#_OPT
+         public BuildTarget CurrentBuildTarget { get; set; } = BuildTarget.NoTarget;
+     }
+     
+@@ -176,6 +177,9 @@ namespace UdonSharp.Compiler
+                 if (rootBinding.programAsset == null) 
+                     continue;
+                 
++                if (rootBinding.assembly == null) // U#_OPT: unchanged program skipped by incremental compiler
++                    continue;
++                
+                 rootBinding.programAsset.ApplyProgram();
+                 
+                 UdonSharpEditorCache.Instance.SetUASMStr(rootBinding.programAsset, rootBinding.assembly);
+@@ -200,7 +204,13 @@ namespace UdonSharp.Compiler
+                 ? UdonSharpEditorCache.DebugInfoType.Editor
+                 : UdonSharpEditorCache.DebugInfoType.Client;
+             
+-            int scriptCount = CurrentJob.Context.ModuleBindings.Count(e => e.programAsset != null);
++            UdonSharpIncrementalCache.Commit(CurrentJob.Context); // U#_OPT: remember fingerprints of compiled programs
++
++            int skippedCount = CurrentJob.Context.IncrementalSkippedCount; // U#_OPT
++            int scriptCount = CurrentJob.Context.ModuleBindings.Count(e => e.programAsset != null) - skippedCount;
++            if (skippedCount > 0) // U#_OPT
++                UdonSharpUtils.Log($"[U# Optimizer] incremental: {skippedCount} unchanged programs reused from cache");
++
+             UdonSharpUtils.Log($"Compile of {scriptCount} script{(scriptCount != 1 ? "s" : "")} finished in {CurrentJob.CompileTimer.Elapsed:mm\\:ss\\.fff}");
+             
+             CleanupCompile();
+@@ -234,7 +244,10 @@ namespace UdonSharp.Compiler
+ 
+         private static void PrintStageTime(string stageName, Stopwatch stopwatch)
+         {
+-            // Debug.Log($"{stageName}: {stopwatch.Elapsed.TotalSeconds * 1000.0}ms");
++            if (!UdonSharpIncrementalCache.ProbeEnabled) // U#_OPT
++                return;
++
++            Debug.Log($"[U# PROBE] {stageName}: {stopwatch.Elapsed.TotalMilliseconds:0.0}ms");
+         }
+ 
+         [PublicAPI]
+@@ -256,6 +269,7 @@ namespace UdonSharp.Compiler
+         {
+             public UdonSharpProgramAsset programAsset;
+             public Type scriptClass;
++            public bool hasSerializedProgram; // U#_OPT
+         }
+ 
+         [PublicAPI]
+@@ -310,7 +324,10 @@ namespace UdonSharp.Compiler
+                 if (hasError)
+                     continue;
+                 
+-                rootProgramLookup.Add(assetPath.Replace('\\', '/'), new ProgramAssetInfo() { programAsset = udonSharpProgram ? udonSharpProgram : null, scriptClass = udonSharpProgram != null ? udonSharpProgram.GetClass() : null });
++                bool hasSerializedProgram = false; // U#_OPT
++                try { hasSerializedProgram = udonSharpProgram.SerializedProgramAsset != null && !string.IsNullOrEmpty(AssetDatabase.GetAssetPath(udonSharpProgram.SerializedProgramAsset)); } catch { }
++
++                rootProgramLookup.Add(assetPath.Replace('\\', '/'), new ProgramAssetInfo() { programAsset = udonSharpProgram ? udonSharpProgram : null, scriptClass = udonSharpProgram != null ? udonSharpProgram.GetClass() : null, hasSerializedProgram = hasSerializedProgram });
+             }
+ 
+             if (hasError)
+@@ -440,6 +457,7 @@ namespace UdonSharp.Compiler
+                     treeBinding.programClass = info.scriptClass;
+                     // ReSharper disable once Unity.NoNullPropagation
+                     treeBinding.programScript = treeBinding?.programAsset?.sourceCsScript;
++                    treeBinding.hasSerializedProgram = info.hasSerializedProgram; // U#_OPT
+                     
+                     rootTrees.Add(treeBinding);
+                 }
+@@ -472,6 +490,8 @@ namespace UdonSharp.Compiler
+                 if (emitResult.Success)
+                 {
+                     builtAssembly = memoryStream.ToArray();
++                    if (UdonSharpIncrementalCache.ProbeEnabled) // U#_OPT
++                        Debug.Log($"[U# PROBE] roslyn assembly bytes={builtAssembly.Length}");
+                 }
+                 else
+                 {
+@@ -574,11 +594,18 @@ namespace UdonSharp.Compiler
+ 
+             (INamedTypeSymbol, ModuleBinding)[] rootTypes = rootUdonSharpTypes.ToArray();
+ 
++            // U#_OPT: incremental compile, only programs whose inputs changed are bound/emitted
++            (INamedTypeSymbol, ModuleBinding)[] rootTypesToCompile = UdonSharpIncrementalCache.Filter(rootTypes, compilationContext);
++            if (rootTypesToCompile.Length < rootTypes.Length)
++                UdonSharpUtils.Log($"[U# Optimizer] incremental: compiling {rootTypesToCompile.Length}/{rootTypes.Length} programs, {rootTypes.Length - rootTypesToCompile.Length} unchanged skipped");
++            if (rootTypesToCompile.Length == 0)
++                return;
++
+             compilationContext.BuildUdonBehaviourInheritanceLookup(rootTypes.Select(e => e.Item1));
+             
+             compilationContext.CurrentPhase = CompilationContext.CompilePhase.Bind;
+ 
+-            BindAllPrograms(rootTypes, compilationContext);
++            BindAllPrograms(rootTypesToCompile, compilationContext);
+ 
+             if (compilationContext.ErrorCount > 0) return;
+ 
+@@ -597,7 +624,7 @@ namespace UdonSharp.Compiler
+             
+             compilationContext.CurrentPhase = CompilationContext.CompilePhase.Emit;
+             
+-            EmitAllPrograms(rootTypes, compilationContext, assembly);
++            EmitAllPrograms(rootTypesToCompile, compilationContext, assembly);
+         }
+ 
+         private static void BindAllPrograms((INamedTypeSymbol, ModuleBinding)[] bindings, CompilationContext compilationContext)
+@@ -737,6 +764,8 @@ namespace UdonSharp.Compiler
+                 EmitContext moduleEmitContext = new EmitContext(assemblyModule, rootTypeSymbol);
+ 
+                 string typeName = TypeSymbol.GetFullTypeName(rootTypeSymbol);
++                Stopwatch probeProgramSw = Stopwatch.StartNew(); // U#_PROBE
++                long probeEmitMs = -1; // U#_PROBE
+ 
+                 long typeID = UdonSharpInternalUtility.GetTypeID(typeName);
+                 
+@@ -768,6 +797,7 @@ namespace UdonSharp.Compiler
+                 try
+                 {
+                     moduleEmitContext.Emit();
++                    probeEmitMs = probeProgramSw.ElapsedMilliseconds; // U#_PROBE
+                 }
+                 catch (CompilerException e)
+                 {
+@@ -830,6 +860,9 @@ namespace UdonSharp.Compiler
+                 {
+                     compilationContext.AddDiagnostic(DiagnosticSeverity.Error, moduleEmitContext.CurrentNode, e.ToString());
+                 }
++
++                if (UdonSharpIncrementalCache.ProbeEnabled && probeProgramSw.ElapsedMilliseconds > 500) // U#_OPT
++                    Debug.Log($"[U# PROBE] program {typeName}: emit={probeEmitMs}ms total={probeProgramSw.ElapsedMilliseconds}ms");
+             }
+         #if !SINGLE_THREAD_BUILD
+             );
+@@ -917,10 +950,16 @@ namespace UdonSharp.Compiler
+         {
+             INamedTypeSymbol rootTypeSymbol = binding.Item1;
+             ModuleBinding rootBinding = binding.Item2;
++            Stopwatch probeSw = Stopwatch.StartNew(); // U#_PROBE
+             List<Value> assemblyValues = rootBinding.assemblyModule.RootTable.GetAllUniqueChildValues();
++            long probeA = probeSw.ElapsedMilliseconds; // U#_PROBE
+             string generatedUasm = rootBinding.assemblyModule.BuildUasmStr();
++            long probeB = probeSw.ElapsedMilliseconds; // U#_PROBE
++            uint probeHeapSize = rootBinding.assemblyModule.GetHeapSize(); // U#_PROBE
++            long probeC = probeSw.ElapsedMilliseconds; // U#_PROBE
+ 
+-            rootBinding.programAsset.AssembleCsProgram(generatedUasm, rootBinding.assemblyModule.GetHeapSize());
++            rootBinding.programAsset.AssembleCsProgram(generatedUasm, probeHeapSize);
++            long probeD = probeSw.ElapsedMilliseconds; // U#_PROBE
+             rootBinding.programAsset.SetUdonAssembly("");
+             rootBinding.programAsset.SetNetworkCallingMetadata(CollectNetworkMetadataFromAttributes(compilationContext, moduleEmitContext));
+ 
+@@ -998,6 +1037,9 @@ namespace UdonSharp.Compiler
+ 
+                 rootBinding.assembly = generatedUasm;
+             }
++
++            if (UdonSharpIncrementalCache.ProbeEnabled && probeSw.ElapsedMilliseconds > 500) // U#_OPT
++                Debug.Log($"[U# PROBE] assemble {typeName}: values={probeA}ms uasm={probeB - probeA}ms({generatedUasm.Length}ch) heapSize={probeC - probeB}ms asm={probeD - probeC}ms rest={probeSw.ElapsedMilliseconds - probeD}ms");
+         }
+ 
+         private static NetworkCallingEntrypointMetadata[] CollectNetworkMetadataFromAttributes(CompilationContext context, EmitContext moduleEmitContext)
+diff --git a/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/UdonSharpIncrementalCache.cs b/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/UdonSharpIncrementalCache.cs
 new file mode 100644
-index 0000000..c412979
+index 0000000..9534f39
 --- /dev/null
-+++ b/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/DshIncremental.cs
-@@ -0,0 +1,389 @@
++++ b/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/UdonSharpIncrementalCache.cs
+@@ -0,0 +1,441 @@
 +using System;
 +using System.Collections.Generic;
 +using System.IO;
@@ -65,20 +444,21 @@ index 0000000..c412979
 +namespace UdonSharp.Compiler
 +{
 +    /// <summary>
-+    /// DSH_OPT: Dependency aware per-program incremental compile cache.
++    /// U#_OPT: Dependency aware per-program incremental compile cache.
 +    ///
 +    /// Every program records which user types appear in its emitted Udon assembly ("# Calling" comments
 +    /// and extern symbol names). A program is only re-bound/re-emitted when the file declaring the
 +    /// program changed, a file declaring one of those referenced types changed, a new file appeared or
 +    /// a file was deleted (the last two fall back to a conservative full rebuild).
 +    /// </summary>
-+    internal static class DshIncremental
++    internal static class UdonSharpIncrementalCache
 +    {
-+        /// <summary>DSH_OPT: set to true to log per phase/program timings while profiling a compile.</summary>
++        /// <summary>U#_OPT: set to true to log per phase/program timings while profiling a compile.</summary>
 +        internal static readonly bool ProbeEnabled = false;
 +
-+        private const int CacheVersion = 4;
-+        private const string CachePath = "Library/UdonSharpCache/DSHIncremental.json";
++        private const int CacheVersion = 5;
++        private const string CachePath = "Library/UdonSharpCache/UdonSharpIncrementalCache.json";
++        private const string LegacyCachePath = "Library/UdonSharpCache/DSHIncremental.json";
 +
 +        [Serializable]
 +        private class FileEntry
@@ -117,6 +497,12 @@ index 0000000..c412979
 +
 +            try
 +            {
++                if (!File.Exists(CachePath) && File.Exists(LegacyCachePath))
++                {
++                    File.Move(LegacyCachePath, CachePath);
++                    Debug.Log("[U# Optimizer] migrated incremental cache: " + LegacyCachePath + " -> " + CachePath);
++                }
++
 +                if (!File.Exists(CachePath))
 +                    return;
 +
@@ -144,7 +530,7 @@ index 0000000..c412979
 +            }
 +            catch (Exception e)
 +            {
-+                Debug.LogWarning("[DSH] incremental cache load failed: " + e.Message);
++                Debug.LogWarning("[U# Optimizer] incremental cache load failed: " + e.Message);
 +            }
 +        }
 +
@@ -284,9 +670,17 @@ index 0000000..c412979
 +                if (paren > callIdx && paren < lineEnd)
 +                {
 +                    int nameStart = callIdx + callPrefix.Length;
-+                    int lastDot = uasm.LastIndexOf('.', paren - 1, paren - nameStart);
-+                    if (lastDot > nameStart)
-+                        AddName(names, uasm.Substring(nameStart, lastDot - nameStart));
++                    int signatureEnd = paren;
++                    int genericStart = uasm.IndexOf('<', nameStart, paren - nameStart);
++                    if (genericStart >= 0)
++                        signatureEnd = genericStart;
++
++                    if (signatureEnd > nameStart)
++                    {
++                        int lastDot = uasm.LastIndexOf('.', signatureEnd - 1, signatureEnd - nameStart);
++                        if (lastDot > nameStart)
++                            AddName(names, uasm.Substring(nameStart, lastDot - nameStart));
++                    }
 +                }
 +
 +                callIdx = uasm.IndexOf(callPrefix, lineEnd, StringComparison.Ordinal);
@@ -301,7 +695,7 @@ index 0000000..c412979
 +        {
 +            Load();
 +
-+            bool force = context.Options.DshForceFullRecompile;
++            bool force = context.Options.IncrementalForceFullRecompile;
 +            ModuleBinding[] modules = context.ModuleBindings ?? new ModuleBinding[0];
 +
 +            HashSet<string> currentFiles = new HashSet<string>();
@@ -315,7 +709,7 @@ index 0000000..c412979
 +                string path = GetKey(module);
 +                string hash = HashText(module.sourceText);
 +                currentFiles.Add(path);
-+                context.DshFingerprints[path] = hash;
++                context.SourceFingerprints[path] = hash;
 +
 +                if (!_storedFiles.TryGetValue(path, out string storedHash) || storedHash != hash)
 +                    changedModules.Add(module);
@@ -342,7 +736,7 @@ index 0000000..c412979
 +                string key = GetKey(binding.Item2);
 +                currentPrograms.Add(key);
 +
-+                bool dirty = forceAll || !binding.Item2.dshHasProgram;
++                bool dirty = forceAll || !binding.Item2.hasSerializedProgram;
 +
 +                if (!dirty)
 +                {
@@ -379,12 +773,12 @@ index 0000000..c412979
 +                    toCompile.Add(binding);
 +                else
 +                {
-+                    binding.Item2.dshSkipped = true;
-+                    context.DshSkippedCount++;
++                    binding.Item2.incrementalSkipped = true;
++                    context.IncrementalSkippedCount++;
 +                }
 +            }
 +
-+            context.DshCurrentPrograms = currentPrograms;
++            context.IncrementalPrograms = currentPrograms;
 +
 +            return toCompile.ToArray();
 +        }
@@ -403,13 +797,13 @@ index 0000000..c412979
 +                programs[GetKey(module)] = HarvestDeps(module.assembly);
 +            }
 +
-+            if (context.DshCurrentPrograms != null)
++            if (context.IncrementalPrograms != null)
 +            {
 +                List<string> stale = new List<string>();
 +
 +                foreach (string path in programs.Keys)
 +                {
-+                    if (!context.DshCurrentPrograms.Contains(path))
++                    if (!context.IncrementalPrograms.Contains(path))
 +                        stale.Add(path);
 +                }
 +
@@ -423,7 +817,7 @@ index 0000000..c412979
 +
 +                Store store = new Store { version = CacheVersion };
 +
-+                foreach (KeyValuePair<string, string> pair in context.DshFingerprints)
++                foreach (KeyValuePair<string, string> pair in context.SourceFingerprints)
 +                    store.files.Add(new FileEntry { path = pair.Key, hash = pair.Value });
 +
 +                foreach (KeyValuePair<string, string> pair in programs)
@@ -431,434 +825,113 @@ index 0000000..c412979
 +
 +                File.WriteAllText(CachePath, JsonUtility.ToJson(store));
 +
++                if (File.Exists(LegacyCachePath))
++                    File.Delete(LegacyCachePath);
++
 +                _loaded = true;
-+                _storedFiles = new Dictionary<string, string>(context.DshFingerprints);
++                _storedFiles = new Dictionary<string, string>(context.SourceFingerprints);
 +                _storedPrograms = programs;
 +            }
 +            catch (Exception e)
 +            {
-+                Debug.LogWarning("[DSH] incremental cache save failed: " + e.Message);
++                Debug.LogWarning("[U# Optimizer] incremental cache save failed: " + e.Message);
++            }
++        }
++
++        /// <summary>U#_OPT: deletes the incremental cache so the next compile starts from a clean state.</summary>
++        public static void ClearCache()
++        {
++            _loaded = false;
++            _storedFiles = null;
++            _storedPrograms = null;
++
++            try
++            {
++                bool deleted = false;
++
++                if (File.Exists(CachePath))
++                {
++                    File.Delete(CachePath);
++                    deleted = true;
++                }
++
++                if (File.Exists(LegacyCachePath))
++                {
++                    File.Delete(LegacyCachePath);
++                    deleted = true;
++                }
++
++                if (deleted)
++                    Debug.Log("[U# Optimizer] cleared incremental cache: " + CachePath);
++                else
++                    Debug.Log("[U# Optimizer] incremental cache is already empty: " + CachePath);
++            }
++            catch (Exception e)
++            {
++                Debug.LogWarning("[U# Optimizer] incremental cache clear failed: " + e.Message);
 +            }
 +        }
 +    }
 +}
-diff --git a/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/Emit/ValueTable.cs b/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/Emit/ValueTable.cs
-index 3e6102f..4a61b41 100644
---- a/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/Emit/ValueTable.cs
-+++ b/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/Emit/ValueTable.cs
-@@ -43,13 +43,52 @@ namespace UdonSharp.Compiler.Emit
- 
-         private HashSet<string> _nameCollisionCheckSet;
- 
-+        // DSH_OPT: values that DirtyAllValues can dirty; constants/locals/internals are always skipped there
-+        private List<Value> _dirtyableValues;
-+
-+        // DSH_OPT: memoized constant lookup instead of a linear scan over every global value
-+        private Dictionary<ConstantLookupKey, Value> _constantValueCache;
-+
-+        private struct ConstantLookupKey : IEquatable<ConstantLookupKey>
-+        {
-+            private readonly TypeSymbol _type;
-+            private readonly object _value;
-+            private readonly bool _isNull;
-+
-+            public ConstantLookupKey(TypeSymbol type, object value)
-+            {
-+                _type = type;
-+                _value = value;
-+                _isNull = value == null;
-+            }
-+
-+            public bool Equals(ConstantLookupKey other)
-+            {
-+                if (!ReferenceEquals(_type, other._type) || _isNull != other._isNull)
-+                    return false;
-+
-+                return _isNull || _value.Equals(other._value);
-+            }
-+
-+            public override bool Equals(object obj)
-+            {
-+                return obj is ConstantLookupKey other && Equals(other);
-+            }
-+
-+            public override int GetHashCode()
-+            {
-+                int hash = System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(_type);
-+                return _isNull ? hash : (hash * 397) ^ _value.GetHashCode();
-+            }
-+        }
-+
-         public List<Value> Values => _values ?? new List<Value>();
- 
-         public ValueTable(AssemblyModule module, ValueTable parent)
-         {
-             Module = module;
-             ParentTable = parent;
--            _nameCollisionCheckSet = ParentTable != null ? new HashSet<string>(ParentTable._nameCollisionCheckSet) : new HashSet<string>();
-+            _nameCollisionCheckSet = new HashSet<string>(); // DSH_OPT: chain lookup in NamesContain instead of copying the parent set
-         }
- 
-         private bool _initialized;
-@@ -60,10 +99,7 @@ namespace UdonSharp.Compiler.Emit
-                 _childTables = new List<ValueTable>();
-                 _values = new List<Value>();
- 
--                if (ParentTable != null)
--                    _uniqueIDTracker = new Dictionary<string, int>(ParentTable._uniqueIDTracker);
--                else
--                    _uniqueIDTracker = new Dictionary<string, int>();
-+                _uniqueIDTracker = new Dictionary<string, int>(); // DSH_OPT: chain lookup in TryGetCounter instead of copying the parent dictionary
- 
-                 _userValues = new Dictionary<Symbol, Value>();
- 
-@@ -84,6 +120,20 @@ namespace UdonSharp.Compiler.Emit
- 
-         public Value GetConstantValue(TypeSymbol type, object value, string debugName = null)
-         {
-+            Dictionary<ConstantLookupKey, Value> cache = GlobalTable._constantValueCache; // DSH_OPT
-+            if (cache == null)
-+            {
-+                cache = new Dictionary<ConstantLookupKey, Value>();
-+                GlobalTable._constantValueCache = cache;
-+            }
-+
-+            ConstantLookupKey key = new ConstantLookupKey(type, value);
-+            Value foundValue;
-+
-+            if (cache.TryGetValue(key, out foundValue))
-+                return foundValue;
-+
-+            // DSH_OPT: fallback for values whose hash/equals do not round-trip consistently
-             foreach (Value globalValue in GlobalTable._values)
-             {
-                 if ((globalValue.Flags & Value.ValueFlags.Constant) != 0 &&
-@@ -91,6 +141,7 @@ namespace UdonSharp.Compiler.Emit
-                     ((value == null && globalValue.DefaultValue == null) ||
-                      (globalValue.DefaultValue != null && globalValue.DefaultValue.Equals(value))))
-                 {
-+                    cache[key] = globalValue;
-                     return globalValue;
-                 }
-             }
-@@ -98,6 +149,7 @@ namespace UdonSharp.Compiler.Emit
-             Value constVal = GlobalTable.CreateValueInternal(type, null, Value.ValueFlags.Constant, debugName);
- 
-             constVal.DefaultValue = value;
-+            cache[key] = constVal; // DSH_OPT
- 
-             return constVal;
-         }
-@@ -182,6 +234,31 @@ namespace UdonSharp.Compiler.Emit
-             return newValue;
-         }
- 
-+        // DSH_OPT: walk the parent chain instead of copying the whole name set into every child table
-+        private bool NamesContain(string name)
-+        {
-+            for (ValueTable table = this; table != null; table = table.ParentTable)
-+            {
-+                if (table._nameCollisionCheckSet != null && table._nameCollisionCheckSet.Contains(name))
-+                    return true;
-+            }
-+
-+            return false;
-+        }
-+
-+        // DSH_OPT: walk the parent chain instead of copying the whole counter dictionary into every child table
-+        private bool TryGetCounter(string name, out int counter)
-+        {
-+            for (ValueTable table = this; table != null; table = table.ParentTable)
-+            {
-+                if (table._uniqueIDTracker != null && table._uniqueIDTracker.TryGetValue(name, out counter))
-+                    return true;
-+            }
-+
-+            counter = 0;
-+            return false;
-+        }
-+
-         private string GetUniqueValueName(TypeSymbol type, Value.ValueFlags flags, string symbolName)
-         {
-             string uniqueName;
-@@ -225,7 +302,7 @@ namespace UdonSharp.Compiler.Emit
-                 
-                 string valueName = $"__{namePrefix}{(symbolName != null ? $"{symbolName}_" : "")}{type.UdonType.ExternSignature}";
- 
--                if (!_uniqueIDTracker.TryGetValue(valueName, out int counter))
-+                if (!TryGetCounter(valueName, out int counter)) // DSH_OPT
-                 {
-                     _uniqueIDTracker.Add(valueName, 0);
-                 }
-@@ -235,7 +312,7 @@ namespace UdonSharp.Compiler.Emit
-                 _uniqueIDTracker[valueName] = counter + 1;
-             }
- 
--            if (_nameCollisionCheckSet.Contains(uniqueName))
-+            if (NamesContain(uniqueName)) // DSH_OPT
-                 throw new InvalidOperationException($"Cannot allocate a symbol with the same name twice: {uniqueName}");
- 
-             _nameCollisionCheckSet.Add(uniqueName);
-@@ -254,6 +331,15 @@ namespace UdonSharp.Compiler.Emit
-             
-             _values.Add(newVal);
- 
-+            // DSH_OPT: keep a compact list of the values DirtyAllValues would not skip
-+            if ((flags & (Value.ValueFlags.Constant | Value.ValueFlags.Local | Value.ValueFlags.Internal | Value.ValueFlags.InternalGlobal)) == 0)
-+            {
-+                if (_dirtyableValues == null)
-+                    _dirtyableValues = new List<Value>();
-+
-+                _dirtyableValues.Add(newVal);
-+            }
-+
-             return newVal;
-         }
- 
-@@ -337,17 +423,13 @@ namespace UdonSharp.Compiler.Emit
- 
-             while (currentTable != null)
-             {
--                if (currentTable._values != null)
--                {
--                    Value[] iterationArray = currentTable._values.ToArray(); // Needed since dirtying can modify the _values list
--                    
--                    foreach (Value val in iterationArray)
--                    {
--                        if (val.IsConstant || val.IsLocal || val.IsInternal)
--                            continue;
-+                List<Value> dirtyableValues = currentTable._dirtyableValues; // DSH_OPT: skip constants/locals/internals entirely
- 
--                        val.MarkDirty();
--                    }
-+                if (dirtyableValues != null)
-+                {
-+                    int count = dirtyableValues.Count; // dirtying does not add values; keep the old ToArray() snapshot semantics
-+                    for (int i = 0; i < count; i++)
-+                        dirtyableValues[i].MarkDirty();
-                 }
- 
-                 currentTable = currentTable.ParentTable;
-diff --git a/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/UdonSharpCompilerV1.cs b/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/UdonSharpCompilerV1.cs
-index 6552c3d..bc3b0fe 100644
---- a/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/UdonSharpCompilerV1.cs
-+++ b/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/UdonSharpCompilerV1.cs
-@@ -1,4 +1,4 @@
--﻿
-+
- // #define SINGLE_THREAD_BUILD
- 
- using System;
-@@ -43,6 +43,7 @@ namespace UdonSharp.Compiler
-         // public bool BuildDebugInfo { get; set; } = true;
-         public bool DisableLogging { get; set; } = false;
-         public bool ConcurrentBuild { get; set; } = true;
-+        public bool DshForceFullRecompile { get; set; } = false; // DSH_OPT
-         public BuildTarget CurrentBuildTarget { get; set; } = BuildTarget.NoTarget;
-     }
-     
-@@ -176,6 +177,9 @@ namespace UdonSharp.Compiler
-                 if (rootBinding.programAsset == null) 
-                     continue;
-                 
-+                if (rootBinding.assembly == null) // DSH_OPT: unchanged program skipped by incremental compiler
-+                    continue;
-+                
-                 rootBinding.programAsset.ApplyProgram();
-                 
-                 UdonSharpEditorCache.Instance.SetUASMStr(rootBinding.programAsset, rootBinding.assembly);
-@@ -200,7 +204,13 @@ namespace UdonSharp.Compiler
-                 ? UdonSharpEditorCache.DebugInfoType.Editor
-                 : UdonSharpEditorCache.DebugInfoType.Client;
-             
--            int scriptCount = CurrentJob.Context.ModuleBindings.Count(e => e.programAsset != null);
-+            DshIncremental.Commit(CurrentJob.Context); // DSH_OPT: remember fingerprints of compiled programs
-+
-+            int skippedCount = CurrentJob.Context.DshSkippedCount; // DSH_OPT
-+            int scriptCount = CurrentJob.Context.ModuleBindings.Count(e => e.programAsset != null) - skippedCount;
-+            if (skippedCount > 0) // DSH_OPT
-+                UdonSharpUtils.Log($"[DSH] incremental: {skippedCount} unchanged programs reused from cache");
-+
-             UdonSharpUtils.Log($"Compile of {scriptCount} script{(scriptCount != 1 ? "s" : "")} finished in {CurrentJob.CompileTimer.Elapsed:mm\\:ss\\.fff}");
-             
-             CleanupCompile();
-@@ -234,7 +244,10 @@ namespace UdonSharp.Compiler
- 
-         private static void PrintStageTime(string stageName, Stopwatch stopwatch)
-         {
--            // Debug.Log($"{stageName}: {stopwatch.Elapsed.TotalSeconds * 1000.0}ms");
-+            if (!DshIncremental.ProbeEnabled) // DSH_OPT
-+                return;
-+
-+            Debug.Log($"[U# PROBE] {stageName}: {stopwatch.Elapsed.TotalMilliseconds:0.0}ms");
-         }
- 
-         [PublicAPI]
-@@ -256,6 +269,7 @@ namespace UdonSharp.Compiler
-         {
-             public UdonSharpProgramAsset programAsset;
-             public Type scriptClass;
-+            public bool dshHasProgram; // DSH_OPT
-         }
- 
-         [PublicAPI]
-@@ -310,7 +324,10 @@ namespace UdonSharp.Compiler
-                 if (hasError)
-                     continue;
-                 
--                rootProgramLookup.Add(assetPath.Replace('\\', '/'), new ProgramAssetInfo() { programAsset = udonSharpProgram ? udonSharpProgram : null, scriptClass = udonSharpProgram != null ? udonSharpProgram.GetClass() : null });
-+                bool dshHasProgram = false; // DSH_OPT
-+                try { dshHasProgram = udonSharpProgram.SerializedProgramAsset != null && !string.IsNullOrEmpty(AssetDatabase.GetAssetPath(udonSharpProgram.SerializedProgramAsset)); } catch { }
-+
-+                rootProgramLookup.Add(assetPath.Replace('\\', '/'), new ProgramAssetInfo() { programAsset = udonSharpProgram ? udonSharpProgram : null, scriptClass = udonSharpProgram != null ? udonSharpProgram.GetClass() : null, dshHasProgram = dshHasProgram });
-             }
- 
-             if (hasError)
-@@ -440,6 +457,7 @@ namespace UdonSharp.Compiler
-                     treeBinding.programClass = info.scriptClass;
-                     // ReSharper disable once Unity.NoNullPropagation
-                     treeBinding.programScript = treeBinding?.programAsset?.sourceCsScript;
-+                    treeBinding.dshHasProgram = info.dshHasProgram; // DSH_OPT
-                     
-                     rootTrees.Add(treeBinding);
-                 }
-@@ -472,6 +490,8 @@ namespace UdonSharp.Compiler
-                 if (emitResult.Success)
-                 {
-                     builtAssembly = memoryStream.ToArray();
-+                    if (DshIncremental.ProbeEnabled) // DSH_OPT
-+                        Debug.Log($"[U# PROBE] roslyn assembly bytes={builtAssembly.Length}");
-                 }
-                 else
-                 {
-@@ -574,11 +594,18 @@ namespace UdonSharp.Compiler
- 
-             (INamedTypeSymbol, ModuleBinding)[] rootTypes = rootUdonSharpTypes.ToArray();
- 
-+            // DSH_OPT: incremental compile, only programs whose inputs changed are bound/emitted
-+            (INamedTypeSymbol, ModuleBinding)[] rootTypesToCompile = DshIncremental.Filter(rootTypes, compilationContext);
-+            if (rootTypesToCompile.Length < rootTypes.Length)
-+                UdonSharpUtils.Log($"[DSH] incremental: compiling {rootTypesToCompile.Length}/{rootTypes.Length} programs, {rootTypes.Length - rootTypesToCompile.Length} unchanged skipped");
-+            if (rootTypesToCompile.Length == 0)
-+                return;
-+
-             compilationContext.BuildUdonBehaviourInheritanceLookup(rootTypes.Select(e => e.Item1));
-             
-             compilationContext.CurrentPhase = CompilationContext.CompilePhase.Bind;
- 
--            BindAllPrograms(rootTypes, compilationContext);
-+            BindAllPrograms(rootTypesToCompile, compilationContext);
- 
-             if (compilationContext.ErrorCount > 0) return;
- 
-@@ -597,7 +624,7 @@ namespace UdonSharp.Compiler
-             
-             compilationContext.CurrentPhase = CompilationContext.CompilePhase.Emit;
-             
--            EmitAllPrograms(rootTypes, compilationContext, assembly);
-+            EmitAllPrograms(rootTypesToCompile, compilationContext, assembly);
-         }
- 
-         private static void BindAllPrograms((INamedTypeSymbol, ModuleBinding)[] bindings, CompilationContext compilationContext)
-@@ -737,6 +764,8 @@ namespace UdonSharp.Compiler
-                 EmitContext moduleEmitContext = new EmitContext(assemblyModule, rootTypeSymbol);
- 
-                 string typeName = TypeSymbol.GetFullTypeName(rootTypeSymbol);
-+                Stopwatch dshProgramSw = Stopwatch.StartNew(); // DSH_PROBE
-+                long dshEmitMs = -1; // DSH_PROBE
- 
-                 long typeID = UdonSharpInternalUtility.GetTypeID(typeName);
-                 
-@@ -768,6 +797,7 @@ namespace UdonSharp.Compiler
-                 try
-                 {
-                     moduleEmitContext.Emit();
-+                    dshEmitMs = dshProgramSw.ElapsedMilliseconds; // DSH_PROBE
-                 }
-                 catch (CompilerException e)
-                 {
-@@ -830,6 +860,9 @@ namespace UdonSharp.Compiler
-                 {
-                     compilationContext.AddDiagnostic(DiagnosticSeverity.Error, moduleEmitContext.CurrentNode, e.ToString());
-                 }
-+
-+                if (DshIncremental.ProbeEnabled && dshProgramSw.ElapsedMilliseconds > 500) // DSH_OPT
-+                    Debug.Log($"[U# PROBE] program {typeName}: emit={dshEmitMs}ms total={dshProgramSw.ElapsedMilliseconds}ms");
-             }
-         #if !SINGLE_THREAD_BUILD
-             );
-@@ -917,10 +950,16 @@ namespace UdonSharp.Compiler
-         {
-             INamedTypeSymbol rootTypeSymbol = binding.Item1;
-             ModuleBinding rootBinding = binding.Item2;
-+            Stopwatch dshSw = Stopwatch.StartNew(); // DSH_PROBE
-             List<Value> assemblyValues = rootBinding.assemblyModule.RootTable.GetAllUniqueChildValues();
-+            long dshA = dshSw.ElapsedMilliseconds; // DSH_PROBE
-             string generatedUasm = rootBinding.assemblyModule.BuildUasmStr();
-+            long dshB = dshSw.ElapsedMilliseconds; // DSH_PROBE
-+            uint dshHeapSize = rootBinding.assemblyModule.GetHeapSize(); // DSH_PROBE
-+            long dshC = dshSw.ElapsedMilliseconds; // DSH_PROBE
- 
--            rootBinding.programAsset.AssembleCsProgram(generatedUasm, rootBinding.assemblyModule.GetHeapSize());
-+            rootBinding.programAsset.AssembleCsProgram(generatedUasm, dshHeapSize);
-+            long dshD = dshSw.ElapsedMilliseconds; // DSH_PROBE
-             rootBinding.programAsset.SetUdonAssembly("");
-             rootBinding.programAsset.SetNetworkCallingMetadata(CollectNetworkMetadataFromAttributes(compilationContext, moduleEmitContext));
- 
-@@ -998,6 +1037,9 @@ namespace UdonSharp.Compiler
- 
-                 rootBinding.assembly = generatedUasm;
-             }
-+
-+            if (DshIncremental.ProbeEnabled && dshSw.ElapsedMilliseconds > 500) // DSH_OPT
-+                Debug.Log($"[U# PROBE] assemble {typeName}: values={dshA}ms uasm={dshB - dshA}ms({generatedUasm.Length}ch) heapSize={dshC - dshB}ms asm={dshD - dshC}ms rest={dshSw.ElapsedMilliseconds - dshD}ms");
-         }
- 
-         private static NetworkCallingEntrypointMetadata[] CollectNetworkMetadataFromAttributes(CompilationContext context, EmitContext moduleEmitContext)
 diff --git a/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Editors/UdonSharpSettings.cs b/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Editors/UdonSharpSettings.cs
-index f6ca2b2..532466c 100644
+index f6ca2b2..57071df 100644
 --- a/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Editors/UdonSharpSettings.cs
 +++ b/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Editors/UdonSharpSettings.cs
-@@ -1,4 +1,4 @@
+@@ -1,11 +1,13 @@
 -﻿
 +
  using System;
  using System.Collections.Generic;
  using System.IO;
-@@ -73,6 +73,9 @@ public class <TemplateClassName> : UdonSharpBehaviour
+ using System.Linq;
++using UdonSharp.Compiler;
+ using UdonSharp.Updater;
+ using UnityEditor;
+ using UnityEngine;
++using UnityEngine.Serialization;
+ 
+ namespace UdonSharpEditor
+ {
+@@ -73,6 +75,10 @@ public class <TemplateClassName> : UdonSharpBehaviour
  
          public bool shouldForceCompile = false;
  
-+        // DSH_OPT: incremental compile - only recompile programs whose sources or dependencies changed.
-+        public bool dshEnableIncrementalCompile = true;
++        // U#_OPT: incremental compile - only recompile programs whose sources or dependencies changed.
++        [FormerlySerializedAs("dshEnableIncrementalCompile")]
++        public bool enableIncrementalCompile = true;
 +
          // Log watcher
          public LogWatcherMode watcherMode = LogWatcherMode.Disabled;
          public string[] logWatcherMatchStrings = Array.Empty<string>();
-@@ -198,6 +201,7 @@ public class <TemplateClassName> : UdonSharpBehaviour
+@@ -198,6 +204,7 @@ public class <TemplateClassName> : UdonSharpBehaviour
          private static readonly GUIContent _includeInlineCodeLabel = new GUIContent("Inline code", "Include C# inline in generated assembly");
          private static readonly GUIContent _listenForVrcExceptionsLabel = new GUIContent("Listen for client exceptions", "Listens for exceptions from Udon and tries to match them to scripts in the project");
          private static readonly GUIContent _scanningBlackListLabel = new GUIContent("Scanning blacklist", "Directories to not watch for source code changes and not include in class lookups");
-+        private static readonly GUIContent _dshIncrementalCompileLabel = new GUIContent("Incremental compile (DSH)", "Only recompile the U# programs whose source files (or dependencies) changed since the last successful compile. Disable to always compile all programs.");
++        private static readonly GUIContent _incrementalCompileLabel = new GUIContent("Incremental compile (U# Optimizer)", "Only recompile the U# programs whose source files (or dependencies) changed since the last successful compile. Disable to always compile all programs.");
          private static readonly GUIContent _forceCompileLabel = new GUIContent("Force compile on upload", "Forces Unity to synchronously compile scripts when a world build is started. Unity will complain and throw errors, but it seems to work. This is a less intrusive way to prevent Unity from corrupting assemblies on upload.");
          private static readonly GUIContent _outputLogWatcherModeLabel = new GUIContent("Output log watch mode", "The log watcher will read log messages from the VRC log and forward them to the editor's console. Prefix mode will only show messages with a given prefix string.");
          private static readonly GUIContent _prefixArrayLabel = new GUIContent("Prefixes", "The list of prefixes that the log watcher will forward to the editor from in-game");
-@@ -268,6 +272,13 @@ Disabling this setting will make the UNITY_EDITOR define not work as expected an
+@@ -268,6 +275,18 @@ Disabling this setting will make the UNITY_EDITOR define not work as expected an
  
                      EditorGUILayout.PropertyField(settingsObject.FindProperty(nameof(UdonSharpSettings.scanningDirectoryBlacklist)), _scanningBlackListLabel, true);
  
-+                    EditorGUILayout.PropertyField(settingsObject.FindProperty(nameof(UdonSharpSettings.dshEnableIncrementalCompile)), _dshIncrementalCompileLabel);
++                    EditorGUILayout.PropertyField(settingsObject.FindProperty(nameof(UdonSharpSettings.enableIncrementalCompile)), _incrementalCompileLabel);
 +
-+                    if (!settings.dshEnableIncrementalCompile)
++                    if (!settings.enableIncrementalCompile)
 +                    {
 +                        EditorGUILayout.HelpBox("Incremental compile is disabled: every compile recompiles all U# programs. Enable it to skip programs unaffected by the last source changes.", MessageType.Info);
++                    }
++
++                    if (GUILayout.Button(new GUIContent("Clear U# Optimizer cache", "Delete Library/UdonSharpCache/UdonSharpIncrementalCache.json. The next compile rebuilds every program.")))
++                    {
++                        UdonSharpIncrementalCache.ClearCache();
 +                    }
 +
                      EditorGUILayout.Space();
  
                      // Interface settings
 diff --git a/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/UdonSharpProgramAsset.cs b/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/UdonSharpProgramAsset.cs
-index 21a0578..447b90e 100644
+index 21a0578..105661c 100644
 --- a/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/UdonSharpProgramAsset.cs
 +++ b/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/UdonSharpProgramAsset.cs
 @@ -1,4 +1,4 @@
@@ -872,7 +945,7 @@ index 21a0578..447b90e 100644
                  return;
  
 -            UdonSharpCompilerV1.Compile(new UdonSharpCompileOptions() { IsEditorBuild = editorBuild });
-+            UdonSharpCompilerV1.Compile(new UdonSharpCompileOptions() { IsEditorBuild = editorBuild, DshForceFullRecompile = forceCompile || !UdonSharpEditor.UdonSharpSettings.GetOrCreateSettings().dshEnableIncrementalCompile }); // DSH_OPT
++            UdonSharpCompilerV1.Compile(new UdonSharpCompileOptions() { IsEditorBuild = editorBuild, IncrementalForceFullRecompile = forceCompile || !UdonSharpEditor.UdonSharpSettings.GetOrCreateSettings().enableIncrementalCompile }); // U#_OPT
          }
  
          private static UdonSharpProgramAsset[] _programAssetCache;

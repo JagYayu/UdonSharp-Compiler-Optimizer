@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.0.1 — 2026-12-05
+
+### Fixed
+- Plain C# dependencies with generic calls are now tracked correctly. `HarvestDeps` used to record the whole generic signature (for example `JagYayuVRCWorldUdonSharpBehaviourExtensionsCheckRequiredFieldJagYayuVRCWorldNecrodancer`) instead of the declaring type, so changing `UdonSharpBehaviourExtensions.cs` did not invalidate the 21 U# programs that call `CheckRequiredField<T>`. It now cuts the `# Calling ...` signature at the first `<` before taking the declaring type. Cache version is now 5; the old cache is discarded once and rebuilt on the next compile.
+
+### Added
+- **Clear U# Optimizer cache** button under *Project Settings → Udon Sharp → Compiler*. It deletes the incremental cache and resets the in-memory cache; the next compile is a full compile. The button calls `UdonSharpIncrementalCache.ClearCache()`.
+
+### Changed
+- Log prefix changed from `[DSH]` to `[U# Optimizer]` (incremental compile messages, cache load/save warnings, cache clear message).
+- The settings toggle is now labelled **Incremental compile (U# Optimizer)**.
+- Internal source markers renamed from `DSH_OPT`/`DSH_PROBE` to `U#_OPT`/`U#_PROBE`; comment-only, no runtime behavior change.
+- Renamed the incremental cache class/file to `UdonSharpIncrementalCache` and moved the cache to `Library/UdonSharpCache/UdonSharpIncrementalCache.json`. The next compile migrates an existing version 5 cache; the settings value is preserved via `[FormerlySerializedAs]`.
+
+### Verified
+- Test project: 56 U# programs, full compile 38.0 s. A comment-only edit to `UdonSharpBehaviourExtensions.cs` produced `compiling 21/56 programs, 35 unchanged skipped`; the cache lists exactly those 21 programs as depending on `UdonSharpBehaviourExtensions`, including `Music.cs`; `UIConsoleUpdater.cs` (no helper dependency) was skipped and its `.uasm` stayed byte-identical. Reverting the edit repeated the 21/56 compile and restored the original file hash in the cache.
+
 ## 1.0.0 — 2026-11-26
 
 First public release.
@@ -7,10 +24,10 @@ First public release.
 ### Added
 - Incremental U# compile: only programs whose source files or dependencies
   changed are recompiled; results are cached in
-  `Library/UdonSharpCache/DSHIncremental.json`.
-- **Incremental compile (DSH)** toggle under
+  `Library/UdonSharpCache/UdonSharpIncrementalCache.json`.
+- **Incremental compile (U# Optimizer)** toggle under
   *Project Settings → Udon Sharp → Compiler* (on by default).
-- Optional profiling probes (`DshIncremental.ProbeEnabled`) for per-phase timings.
+- Optional profiling probes (`UdonSharpIncrementalCache.ProbeEnabled`) for per-phase timings.
 - `scripts/install.ps1` — install / revert the patch into a Unity project, with backup.
 - `patch/udonsharp-compile-opt.patch` — the same change as a plain `git apply` patch.
 

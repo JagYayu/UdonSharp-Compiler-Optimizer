@@ -60,11 +60,11 @@ Overwrite the same relative paths under `Packages/com.vrchat.worlds/Integrations
 |---|---|
 | `Editor/Compiler/Emit/ValueTable.cs` | Name set / counter map are now resolved by **walking the parent chain** (no per-scope copies); new `_dirtyableValues` list so `DirtyAllValues` only visits dirtyable values; **memoised** constant lookup |
 | `Editor/Compiler/Assembly/AssemblyModule.cs` | `BuildUasmStr`'s `StringBuilder` is **preallocated** (`_instructions.Count * 48 + 4096`) |
-| `Editor/Compiler/DshIncremental.cs` | **New**: incremental compile core (SHA-256 fingerprints, dependency-name invalidation, cache at `Library/UdonSharpCache/DSHIncremental.json`) |
-| `Editor/Compiler/UdonSharpCompilerV1.cs` | Wires incremental compile in: only bind/emit programs that need it; `TickCompile` skips untouched programs; probe switch `DshIncremental.ProbeEnabled` |
-| `Editor/Compiler/CompilationContext.cs` | Adds `dshSkipped`, `dshHasProgram`, `DshFingerprints`, `DshCurrentPrograms`, `DshSkippedCount` |
-| `Editor/UdonSharpProgramAsset.cs` | `CompileAllCsPrograms` forwards `forceCompile` and the settings toggle to the compiler (`DshForceFullRecompile`) |
-| `Editor/Editors/UdonSharpSettings.cs` | New **"Incremental compile (DSH)"** toggle in the settings panel, on by default |
+| `Editor/Compiler/UdonSharpIncrementalCache.cs` | **New**: incremental compile core (SHA-256 fingerprints, dependency-name invalidation, cache at `Library/UdonSharpCache/UdonSharpIncrementalCache.json`) |
+| `Editor/Compiler/UdonSharpCompilerV1.cs` | Wires incremental compile in: only bind/emit programs that need it; `TickCompile` skips untouched programs; probe switch `UdonSharpIncrementalCache.ProbeEnabled` |
+| `Editor/Compiler/CompilationContext.cs` | Adds `incrementalSkipped`, `hasSerializedProgram`, `SourceFingerprints`, `IncrementalPrograms`, `IncrementalSkippedCount` |
+| `Editor/UdonSharpProgramAsset.cs` | `CompileAllCsPrograms` forwards `forceCompile` and the settings toggle to the compiler (`IncrementalForceFullRecompile`) |
+| `Editor/Editors/UdonSharpSettings.cs` | New **"Incremental compile (U# Optimizer)"** toggle and **"Clear U# Optimizer cache"** button in the settings panel; toggle on by default |
 
 ---
 
@@ -90,7 +90,7 @@ Overwrite the same relative paths under `Packages/com.vrchat.worlds/Integrations
    cd /path/to/YourUnityProject
    git apply --check /path/to/repo/patch/udonsharp-compile-opt.patch   # dry run
    git apply /path/to/repo/patch/udonsharp-compile-opt.patch
-   git add -f Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/DshIncremental.cs
+   git add -f Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/UdonSharpIncrementalCache.cs
    ```
 
    **Option C — manual copy**
@@ -98,9 +98,9 @@ Overwrite the same relative paths under `Packages/com.vrchat.worlds/Integrations
    Copy `dist/Packages/com.vrchat.worlds/Integrations/UdonSharp/**` over the same paths in your project.
 
 4. Open Unity and let scripts recompile (one domain reload is expected).
-5. Go to **Project Settings → Udon Sharp → Compiler** and confirm the new **"Incremental compile (DSH)"** option exists and is checked.
+5. Go to **Project Settings → Udon Sharp → Compiler** and confirm the new **"Incremental compile (U# Optimizer)"** option exists and is checked. The same section has the **Clear U# Optimizer cache** button.
 
-The first compile after installation is a **full** compile (it builds the fingerprint cache); incremental behaviour starts afterwards.
+The first compile after installation is a **full** compile (it builds the fingerprint cache); incremental behaviour starts afterwards. An existing version 5 cache is migrated automatically; a 1.0.0 cache (version 4) is discarded and rebuilt once.
 
 > If the Console shows `error CS`, check that your `com.vrchat.worlds` is exactly **3.10.6**. Do not force this on a different version — re-derive the patch from that version's sources instead.
 
@@ -110,10 +110,10 @@ The first compile after installation is a **full** compile (it builds the finger
 
 ### The incremental toggle
 
-**Project Settings → Udon Sharp → Compiler → Incremental compile (DSH)**
+**Project Settings → Udon Sharp → Compiler → Incremental compile (U# Optimizer)**
 
 - ✅ On (default): only programs whose own files or dependencies changed are rebuilt; the rest reuse their existing program assets.
-- ⬜ Off: every compile rebuilds all 53 programs (identical to stock behaviour — useful for troubleshooting).
+- ⬜ Off: every compile rebuilds all programs (identical to stock behaviour — useful for troubleshooting).
 
 Note that **forced full compiles still bypass the cache**: U#'s Force Compile menu item, switching build targets, and `UdonSharpProgramAsset.CompileAllCsPrograms(forceCompile: true, ...)`.
 
@@ -122,8 +122,8 @@ Note that **forced full compiles still bypass the cache**: U#'s Force Compile me
 The Console gains lines like:
 
 ```
-[DSH] incremental: compiling 1/53 programs, 52 unchanged skipped
-[DSH] incremental: 52 unchanged programs reused from cache
+[U# Optimizer] incremental: compiling 1/53 programs, 52 unchanged skipped
+[U# Optimizer] incremental: 52 unchanged programs reused from cache
 [UdonSharp] Compile of 1 script finished in 00:05.632
 ```
 
@@ -131,11 +131,11 @@ Full compiles still log `Compile of 53 scripts finished in 00:26.997`.
 
 ### Clearing the incremental cache
 
-Delete `Library/UdonSharpCache/DSHIncremental.json` (or the whole `Library/UdonSharpCache` folder); it is rebuilt on the next compile and existing program assets are unaffected.
+Use **Project Settings → Udon Sharp → Compiler → Clear U# Optimizer cache**. It deletes `Library/UdonSharpCache/UdonSharpIncrementalCache.json`, resets the in-memory cache, and the next compile is a full compile; existing program assets are unaffected. You can still delete the file manually.
 
 ### Re-running the measurements
 
-Set `DshIncremental.ProbeEnabled` to `true` (top of `Editor/Compiler/DshIncremental.cs`). The Console then prints `[U# PROBE]` timings per phase (Setup / Roslyn Emit / Bind / Emit + Assembly / per-program emit / uasm sub-steps). **Enable it for diagnostics only** — the probes add overhead.
+Set `UdonSharpIncrementalCache.ProbeEnabled` to `true` (top of `Editor/Compiler/UdonSharpIncrementalCache.cs`). The Console then prints `[U# PROBE]` timings per phase (Setup / Roslyn Emit / Bind / Emit + Assembly / per-program emit / uasm sub-steps). **Enable it for diagnostics only** — the probes add overhead.
 
 ---
 
@@ -143,18 +143,18 @@ Set `DshIncremental.ProbeEnabled` to `true` (top of `Editor/Compiler/DshIncremen
 
 1. Close Unity.
 2. Restore your backup (or reinstall `com.vrchat.worlds` 3.10.6 from VRChat Creator Companion / the official SDK).
-3. Optionally delete `Library/UdonSharpCache/DSHIncremental.json`.
+3. Optionally delete `Library/UdonSharpCache/UdonSharpIncrementalCache.json`.
 4. Reopen Unity; the settings toggle disappears with the patch.
 
 If the project is a git repo and this patch is the only change, `git apply -R patch/udonsharp-compile-opt.patch` reverses it.
-If you installed with the script, run `install.ps1 -Project <path> -Revert`: it restores the originals from `.backup/<timestamp>` and deletes the added `DshIncremental.cs`.
+If you installed with the script, run `install.ps1 -Project <path> -Revert`: it restores the originals from `.backup/<timestamp>` and deletes the added `UdonSharpIncrementalCache.cs`.
 
 ---
 
 ## Caveats / known limitations
 
 - **Upgrading the VRChat SDK overwrites these files** (the VRChat package manager replaces the whole package). Re-apply the patch after an upgrade, and only onto sources that still match 3.10.6's layout.
-- `Packages/.gitignore` contains `com.vrchat.*/`, which ignores the entire package directory: the **new** `DshIncremental.cs` will not show up in `git status`. Run `git add -f` once before committing.
+- `Packages/.gitignore` contains `com.vrchat.*/`, which ignores the entire package directory: the **new** `UdonSharpIncrementalCache.cs` will not show up in `git status`. Run `git add -f` once before committing.
 - **Peak memory is still ≈9.9 GB**: the 41 MB uasm string, the 920k instruction objects and the assembler's intermediate structures all remain. Reducing memory requires bypassing the text assembler (building `IUdonProgram` directly) — out of scope here.
 - **Editing `level.cs` still costs ≈26 s**: `NecroLevel` is a single program, so its emit + assembly cannot be parallelised. Going faster requires splitting that program (at the cost of `SendCustomEvent` calls across behaviours).
 - The incremental dependency check is a **heuristic** derived from the previous uasm (`# Calling Type.Member(` and similar symbols). Deleting files, a missing cache or missing program assets fall back to a full compile; if you suspect a missed rebuild, use Force Compile or switch the toggle off temporarily.
@@ -166,7 +166,7 @@ If you installed with the script, run `install.ps1 -Project <path> -Revert`: it 
 
 - This is an **unofficial** project, not affiliated with or endorsed by VRChat Inc.
 - The seven files under `dist/` are modified copies of **VRChat SDK - Worlds 3.10.6**, © VRChat Inc., and remain governed by the [VRChat SDK License](https://hello.vrchat.com/legal/sdk) — see [NOTICE.md](NOTICE.md).
-- This project's own additions (`DshIncremental.cs`, the `DSH_OPT` hunks, the install script and docs) are released under the [WTFPL](LICENSE) (Do What The Fuck You Want To Public License).
+- This project's own additions (`UdonSharpIncrementalCache.cs`, the `U#_OPT` hunks, the install script and docs) are released under the [WTFPL](LICENSE) (Do What The Fuck You Want To Public License).
 - Use at your own risk. If you are a rights holder and want these files removed, open an issue and they will be taken down promptly.
 
 ---
@@ -175,9 +175,9 @@ If you installed with the script, run `install.ps1 -Project <path> -Revert`: it 
 
 - Entry point: `UdonSharpProgramAsset.CompileAllCsPrograms(bool forceCompile, bool editorBuild)` → `UdonSharpCompilerV1.Compile(options)`.
 - Phases: Setup → Roslyn Compile → Roslyn Emit → Bind → Emit + Udon Assembly → (main thread) ApplyProgram / Rehash / Scene Fixup.
-- Filtering point: inside `UdonSharpCompilerV1.Compile(context, options)`, `DshIncremental.Filter(...)` narrows `rootTypes` to `rootTypesToCompile`; Bind and Emit only process that subset, while `BuildUdonBehaviourInheritanceLookup` still uses the full set.
-- Cache format: `{ version: 4, entries: [{ path, fp }], programs: [{ path, deps[] }] }` in `Library/UdonSharpCache/DSHIncremental.json`.
-- Probe switch: `DshIncremental.ProbeEnabled`.
+- Filtering point: inside `UdonSharpCompilerV1.Compile(context, options)`, `UdonSharpIncrementalCache.Filter(...)` narrows `rootTypes` to `rootTypesToCompile`; Bind and Emit only process that subset, while `BuildUdonBehaviourInheritanceLookup` still uses the full set.
+- Cache format: `{ version: 5, files: [{ path, hash }], programs: [{ path, deps }] }` in `Library/UdonSharpCache/UdonSharpIncrementalCache.json`.
+- Probe switch: `UdonSharpIncrementalCache.ProbeEnabled`.
 
 ## Version
 

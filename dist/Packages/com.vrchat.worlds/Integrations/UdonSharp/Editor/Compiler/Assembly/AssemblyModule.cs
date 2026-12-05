@@ -220,7 +220,7 @@ namespace UdonSharp.Compiler.Assembly
         
         public string BuildUasmStr()
         {
-            StringBuilder uasmBuilder = new StringBuilder(_instructions.Count * 48 + 4096); // DSH_OPT: preallocate to avoid repeated 41MB buffer growth
+            StringBuilder uasmBuilder = new StringBuilder(_instructions.Count * 48 + 4096); // U#_OPT: preallocate to avoid repeated 41MB buffer growth
             
             BuildDataBlock(uasmBuilder);
             BuildInstructionUasm(uasmBuilder);
