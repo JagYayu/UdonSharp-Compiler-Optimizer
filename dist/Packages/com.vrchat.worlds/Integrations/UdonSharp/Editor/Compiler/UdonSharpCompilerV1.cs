@@ -6,9 +6,11 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using JetBrains.Annotations;
@@ -250,6 +252,137 @@ namespace UdonSharp.Compiler
             Debug.Log($"[U# PROBE] {stageName}: {stopwatch.Elapsed.TotalMilliseconds:0.0}ms");
         }
 
+        /// <summary>
+        /// U#_OPT: builds signatures for the instance fields that AssembleProgram reads from the Roslyn assembly.
+        /// A root is only cacheable when every field in its base chain up to UdonSharpBehaviour has a constant/default
+        /// initializer and no explicit constructor; otherwise changing method code could change the default silently.
+        /// </summary>
+        private static bool TryBuildFieldSignatures((INamedTypeSymbol, ModuleBinding)[] roots, CSharpCompilation compilation,
+            out Dictionary<string, string> signatures)
+        {
+            signatures = new Dictionary<string, string>();
+            bool allCacheable = true;
+
+            foreach ((INamedTypeSymbol, ModuleBinding) root in roots)
+            {
+                string typeName = TypeSymbol.GetFullTypeName(root.Item1);
+                if (string.IsNullOrEmpty(typeName) || !TryBuildFieldSignature(root.Item1, compilation, out string signature))
+                {
+                    allCacheable = false;
+                    continue;
+                }
+
+                signatures[typeName] = signature;
+            }
+
+            return allCacheable && signatures.Count == roots.Length;
+        }
+
+        private static bool TryBuildFieldSignature(INamedTypeSymbol rootType, CSharpCompilation compilation, out string signature)
+        {
+            StringBuilder builder = new StringBuilder();
+            INamedTypeSymbol type = rootType;
+
+            while (type != null && !IsUdonSharpBehaviourType(type))
+            {
+                builder.Append("T:").Append(type.ToDisplayString()).AppendLine();
+                builder.Append("B:").Append(type.BaseType?.ToDisplayString() ?? string.Empty).AppendLine();
+
+                foreach (IMethodSymbol constructor in type.InstanceConstructors)
+                {
+                    if (!constructor.IsImplicitlyDeclared)
+                    {
+                        signature = null;
+                        return false;
+                    }
+                }
+
+                foreach (IFieldSymbol field in type.GetMembers().OfType<IFieldSymbol>())
+                {
+                    if (field.IsStatic)
+                        continue;
+
+                    if (field.IsImplicitlyDeclared)
+                    {
+                        signature = null;
+                        return false;
+                    }
+
+                    VariableDeclaratorSyntax declarator = field.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax() as VariableDeclaratorSyntax;
+                    if (declarator == null)
+                    {
+                        signature = null;
+                        return false;
+                    }
+
+                    builder.Append("F:").Append(field.Name).Append('|')
+                        .Append(field.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)).Append('|');
+
+                    foreach (AttributeData attribute in field.GetAttributes())
+                        builder.Append(attribute.AttributeClass?.ToDisplayString() ?? string.Empty).Append(',');
+
+                    builder.Append('|');
+
+                    if (declarator.Initializer == null)
+                    {
+                        builder.Append("default");
+                    }
+                    else
+                    {
+                        ExpressionSyntax initializer = UnwrapSuppressNullableWarning(declarator.Initializer.Value);
+                        if (initializer is DefaultExpressionSyntax)
+                        {
+                            builder.Append("default");
+                        }
+                        else
+                        {
+                            SemanticModel model = compilation.GetSemanticModel(declarator.SyntaxTree);
+                            Optional<object> constant = model.GetConstantValue(initializer);
+                            if (!constant.HasValue)
+                            {
+                                signature = null;
+                                return false;
+                            }
+
+                            builder.Append(constant.Value == null
+                                ? "null"
+                                : Convert.ToString(constant.Value, CultureInfo.InvariantCulture));
+                        }
+                    }
+
+                    builder.AppendLine();
+                }
+
+                type = type.BaseType;
+            }
+
+            if (type == null)
+            {
+                signature = null;
+                return false;
+            }
+
+            signature = builder.ToString();
+            return true;
+        }
+
+        private static ExpressionSyntax UnwrapSuppressNullableWarning(ExpressionSyntax expression)
+        {
+            while (expression is PostfixUnaryExpressionSyntax postfix &&
+                   postfix.OperatorToken.IsKind(SyntaxKind.ExclamationToken))
+            {
+                expression = postfix.Operand;
+            }
+
+            return expression;
+        }
+
+        private static bool IsUdonSharpBehaviourType(INamedTypeSymbol type)
+        {
+            return type.Name == "UdonSharpBehaviour" &&
+                   type.ContainingNamespace?.ToDisplayString() == "UdonSharp";
+        }
+
         [PublicAPI]
         public static void CompileSync(UdonSharpCompileOptions options = null)
         {
@@ -480,36 +613,6 @@ namespace UdonSharp.Compiler
 
             compilationContext.RoslynCompilation = compilation;
 
-            byte[] builtAssembly = null;
-            
-            Stopwatch roslynEmitTimer = Stopwatch.StartNew();
-            
-            using (MemoryStream memoryStream = new MemoryStream())
-            {
-                EmitResult emitResult = compilation.Emit(memoryStream);
-                if (emitResult.Success)
-                {
-                    builtAssembly = memoryStream.ToArray();
-                    if (UdonSharpIncrementalCache.ProbeEnabled) // U#_OPT
-                        Debug.Log($"[U# PROBE] roslyn assembly bytes={builtAssembly.Length}");
-                }
-                else
-                {
-                    foreach (Diagnostic diag in emitResult.Diagnostics)
-                    {
-                        if (diag.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error)
-                        {
-                            compilationContext.AddDiagnostic(DiagnosticSeverity.Error, diag.Location, $"{diag.Severity.ToString().ToLower()} {diag.Id}: {diag.GetMessage()}");
-                        }
-                    }
-                }
-            }
-            
-            PrintStageTime("Roslyn Emit", roslynEmitTimer);
-
-            if (compilationContext.ErrorCount > 0)
-                return;
-
             foreach (ModuleBinding tree in syntaxTrees)
                 tree.semanticModel = compilation.GetSemanticModel(tree.tree);
 
@@ -601,6 +704,85 @@ namespace UdonSharp.Compiler
             if (rootTypesToCompile.Length == 0)
                 return;
 
+            if (compilationContext.ErrorCount > 0)
+                return;
+
+            Dictionary<string, string> fieldSignatures = null;
+            bool allFieldsCacheable = TryBuildFieldSignatures(rootTypesToCompile, compilation, out fieldSignatures);
+
+            byte[] builtAssembly = null;
+            System.Reflection.Assembly assembly = null;
+            bool reusedCachedAssembly = false;
+            Stopwatch roslynEmitTimer = Stopwatch.StartNew();
+
+            if (!compilationContext.Options.IncrementalForceFullRecompile && allFieldsCacheable &&
+                UdonSharpIncrementalCache.TryGetCachedAssembly(fieldSignatures, out byte[] cachedAssembly))
+            {
+                try
+                {
+                    using (new UdonSharpUtils.UdonSharpAssemblyLoadStripScope())
+                        assembly = System.Reflection.Assembly.Load(cachedAssembly);
+                    reusedCachedAssembly = true;
+                }
+                catch (Exception e)
+                {
+                    Debug.LogWarning("[U# Optimizer] cached assembly load failed: " + e.Message);
+                }
+            }
+
+            if (assembly == null)
+            {
+                using (MemoryStream memoryStream = new MemoryStream())
+                {
+                    EmitResult emitResult = compilation.Emit(memoryStream);
+                    if (emitResult.Success)
+                    {
+                        builtAssembly = memoryStream.ToArray();
+                        if (UdonSharpIncrementalCache.ProbeEnabled) // U#_OPT
+                            Debug.Log($"[U# PROBE] roslyn assembly bytes={builtAssembly.Length}");
+                    }
+                    else
+                    {
+                        foreach (Diagnostic diag in emitResult.Diagnostics)
+                        {
+                            if (diag.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error)
+                            {
+                                compilationContext.AddDiagnostic(DiagnosticSeverity.Error, diag.Location, $"{diag.Severity.ToString().ToLower()} {diag.Id}: {diag.GetMessage()}");
+                            }
+                        }
+                    }
+                }
+
+                if (compilationContext.ErrorCount == 0)
+                {
+                    try
+                    {
+                        using (new UdonSharpUtils.UdonSharpAssemblyLoadStripScope())
+                            assembly = System.Reflection.Assembly.Load(builtAssembly);
+                    }
+                    catch (Exception e)
+                    {
+                        compilationContext.AddDiagnostic(DiagnosticSeverity.Error, (Location)null, e.ToString());
+                    }
+                }
+
+                if (compilationContext.ErrorCount == 0)
+                    UdonSharpIncrementalCache.SaveCachedAssembly(builtAssembly, fieldSignatures);
+            }
+
+            if (reusedCachedAssembly)
+            {
+                if (UdonSharpIncrementalCache.ProbeEnabled) // U#_OPT
+                    Debug.Log("[U# PROBE] Roslyn Emit: skipped (cached assembly)");
+            }
+            else
+            {
+                PrintStageTime("Roslyn Emit", roslynEmitTimer);
+            }
+
+            if (compilationContext.ErrorCount > 0)
+                return;
+
             compilationContext.BuildUdonBehaviourInheritanceLookup(rootTypes.Select(e => e.Item1));
             
             compilationContext.CurrentPhase = CompilationContext.CompilePhase.Bind;
@@ -609,19 +791,6 @@ namespace UdonSharp.Compiler
 
             if (compilationContext.ErrorCount > 0) return;
 
-            System.Reflection.Assembly assembly = null;
-            try
-            {
-                using (new UdonSharpUtils.UdonSharpAssemblyLoadStripScope())
-                    assembly = System.Reflection.Assembly.Load(builtAssembly);
-            }
-            catch (Exception e)
-            {
-                compilationContext.AddDiagnostic(DiagnosticSeverity.Error, (Location)null, e.ToString());
-            }
-            
-            if (compilationContext.ErrorCount > 0) return;
-            
             compilationContext.CurrentPhase = CompilationContext.CompilePhase.Emit;
             
             EmitAllPrograms(rootTypesToCompile, compilationContext, assembly);

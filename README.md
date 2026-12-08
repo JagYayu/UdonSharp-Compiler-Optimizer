@@ -22,6 +22,8 @@ Test project: *Crypt of the Necrodancer VRChat Edition* — 53 U# programs, one 
 | Single-program emit (instrumented) | 59.5 s | **11.5 s** |
 | Udon text assembly (41 MB, closed-source assembler) | 8.5 s | 5.4 s (only string building improved) |
 
+**1.0.2 measurement (63-program project):** a no-change compile now returns after filtering in **0.6–1.6 s** (was 8.1 s); a method-only edit compiles `1/63` in **7.7 s** (was 14.4 s) and logs `Roslyn Emit: skipped (cached assembly)`. A field-default change still forces a fresh Roslyn emit (17.2 s), and U# Bind (~6.5 s) is now the dominant phase. Full compile: 39.2 s for 63 programs.
+
 Correctness: all 53 `.uasm` outputs were compared byte-for-byte against the pre-patch baseline with SHA-256 — **53/53 identical** (opcode histograms and line counts match too). Method ordering differences for a handful of programs between domain reloads are pre-existing U# nondeterminism, present in stock U# as well.
 
 ---
@@ -60,8 +62,8 @@ Overwrite the same relative paths under `Packages/com.vrchat.worlds/Integrations
 |---|---|
 | `Editor/Compiler/Emit/ValueTable.cs` | Name set / counter map are now resolved by **walking the parent chain** (no per-scope copies); new `_dirtyableValues` list so `DirtyAllValues` only visits dirtyable values; **memoised** constant lookup |
 | `Editor/Compiler/Assembly/AssemblyModule.cs` | `BuildUasmStr`'s `StringBuilder` is **preallocated** (`_instructions.Count * 48 + 4096`) |
-| `Editor/Compiler/UdonSharpIncrementalCache.cs` | **New**: incremental compile core (SHA-256 fingerprints, dependency-name invalidation, cache at `Library/UdonSharpCache/UdonSharpIncrementalCache.json`) |
-| `Editor/Compiler/UdonSharpCompilerV1.cs` | Wires incremental compile in: only bind/emit programs that need it; `TickCompile` skips untouched programs; probe switch `UdonSharpIncrementalCache.ProbeEnabled` |
+| `Editor/Compiler/UdonSharpIncrementalCache.cs` | **New**: incremental compile core (SHA-256 fingerprints, dependency-name invalidation, main cache at `Library/UdonSharpCache/UdonSharpIncrementalCache.json`) plus the reusable Roslyn assembly cache (`UdonSharpIncrementalAssembly.dll` + `.json`) |
+| `Editor/Compiler/UdonSharpCompilerV1.cs` | Wires incremental compile in: filters **before** Roslyn Emit, only bind/emit programs that need it, and reuses the cached assembly for field-safe method-only edits; `TickCompile` skips untouched programs; probe switch `UdonSharpIncrementalCache.ProbeEnabled` |
 | `Editor/Compiler/CompilationContext.cs` | Adds `incrementalSkipped`, `hasSerializedProgram`, `SourceFingerprints`, `IncrementalPrograms`, `IncrementalSkippedCount` |
 | `Editor/UdonSharpProgramAsset.cs` | `CompileAllCsPrograms` forwards `forceCompile` and the settings toggle to the compiler (`IncrementalForceFullRecompile`) |
 | `Editor/Editors/UdonSharpSettings.cs` | New **"Incremental compile (U# Optimizer)"** toggle and **"Clear U# Optimizer cache"** button in the settings panel; toggle on by default |
@@ -100,7 +102,7 @@ Overwrite the same relative paths under `Packages/com.vrchat.worlds/Integrations
 4. Open Unity and let scripts recompile (one domain reload is expected).
 5. Go to **Project Settings → Udon Sharp → Compiler** and confirm the new **"Incremental compile (U# Optimizer)"** option exists and is checked. The same section has the **Clear U# Optimizer cache** button.
 
-The first compile after installation is a **full** compile (it builds the fingerprint cache); incremental behaviour starts afterwards. An existing version 5 cache is migrated automatically; a 1.0.0 cache (version 4) is discarded and rebuilt once.
+The first compile after installation is a **full** compile (it builds the fingerprint cache and the assembly cache); incremental behaviour starts afterwards. An existing version 5 cache is migrated automatically; a 1.0.0 cache (version 4) is discarded and rebuilt once. If the assembly cache is missing, the next compile that needs it simply emits once and repopulates it.
 
 > If the Console shows `error CS`, check that your `com.vrchat.worlds` is exactly **3.10.6**. Do not force this on a different version — re-derive the patch from that version's sources instead.
 
@@ -127,11 +129,11 @@ The Console gains lines like:
 [UdonSharp] Compile of 1 script finished in 00:05.632
 ```
 
-Full compiles still log `Compile of 53 scripts finished in 00:26.997`.
+Full compiles still log `Compile of 53 scripts finished in 00:26.997`. With probes on, a method-only edit that reuses the cached assembly also prints `[U# PROBE] Roslyn Emit: skipped (cached assembly)`.
 
 ### Clearing the incremental cache
 
-Use **Project Settings → Udon Sharp → Compiler → Clear U# Optimizer cache**. It deletes `Library/UdonSharpCache/UdonSharpIncrementalCache.json`, resets the in-memory cache, and the next compile is a full compile; existing program assets are unaffected. You can still delete the file manually.
+Use **Project Settings → Udon Sharp → Compiler → Clear U# Optimizer cache**. It deletes `Library/UdonSharpCache/UdonSharpIncrementalCache.json`, `Library/UdonSharpCache/UdonSharpIncrementalAssembly.dll`, and `Library/UdonSharpCache/UdonSharpIncrementalAssembly.json`, resets the in-memory cache, and the next compile is a full compile; existing program assets are unaffected. You can still delete those files manually.
 
 ### Re-running the measurements
 
@@ -143,7 +145,7 @@ Set `UdonSharpIncrementalCache.ProbeEnabled` to `true` (top of `Editor/Compiler/
 
 1. Close Unity.
 2. Restore your backup (or reinstall `com.vrchat.worlds` 3.10.6 from VRChat Creator Companion / the official SDK).
-3. Optionally delete `Library/UdonSharpCache/UdonSharpIncrementalCache.json`.
+3. Optionally delete `Library/UdonSharpCache/UdonSharpIncrementalCache.json`, `UdonSharpIncrementalAssembly.dll`, and `UdonSharpIncrementalAssembly.json`.
 4. Reopen Unity; the settings toggle disappears with the patch.
 
 If the project is a git repo and this patch is the only change, `git apply -R patch/udonsharp-compile-opt.patch` reverses it.
@@ -174,13 +176,14 @@ If you installed with the script, run `install.ps1 -Project <path> -Revert`: it 
 ## Implementation notes (for maintainers)
 
 - Entry point: `UdonSharpProgramAsset.CompileAllCsPrograms(bool forceCompile, bool editorBuild)` → `UdonSharpCompilerV1.Compile(options)`.
-- Phases: Setup → Roslyn Compile → Roslyn Emit → Bind → Emit + Udon Assembly → (main thread) ApplyProgram / Rehash / Scene Fixup.
-- Filtering point: inside `UdonSharpCompilerV1.Compile(context, options)`, `UdonSharpIncrementalCache.Filter(...)` narrows `rootTypes` to `rootTypesToCompile`; Bind and Emit only process that subset, while `BuildUdonBehaviourInheritanceLookup` still uses the full set.
-- Cache format: `{ version: 5, files: [{ path, hash }], programs: [{ path, deps }] }` in `Library/UdonSharpCache/UdonSharpIncrementalCache.json`.
+- Phases: Setup → Roslyn Compile → root discovery/filter → Roslyn Emit (or cached assembly) → Bind → Emit + Udon Assembly → (main thread) ApplyProgram / Rehash / Scene Fixup.
+- Filtering point: inside `UdonSharpCompilerV1.Compile(context, options)`, `UdonSharpIncrementalCache.Filter(...)` now runs **before Roslyn Emit** and narrows `rootTypes` to `rootTypesToCompile`; Bind and Emit only process that subset, while `BuildUdonBehaviourInheritanceLookup` still uses the full set. When `rootTypesToCompile` is empty, the compile returns without emitting at all.
+- Main incremental cache format: `{ version: 5, files: [{ path, hash }], programs: [{ path, deps }] }` in `Library/UdonSharpCache/UdonSharpIncrementalCache.json`.
+- Assembly cache: `UdonSharpIncrementalAssembly.dll` plus `UdonSharpIncrementalAssembly.json` (version 1) in the same directory. The JSON records a per-type field signature (type/base chain, field name/type/attributes, constant/default initializer). A cached assembly is reused only when every root to compile has a matching signature and no explicit constructor; otherwise the compiler emits normally and overwrites the cache.
 - Probe switch: `UdonSharpIncrementalCache.ProbeEnabled`.
 
 ## Version
 
 - Patch baseline: `com.vrchat.worlds` 3.10.6 (Unity 2022.3.22f1)
 - Files: 7 (1 of them new)
-- Patch size: ≈38 KB (`udonsharp-compile-opt.patch`)
+- Patch size: ≈57 KB (`udonsharp-compile-opt.patch`)

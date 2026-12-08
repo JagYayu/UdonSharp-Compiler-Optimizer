@@ -282,7 +282,7 @@ Disabling this setting will make the UNITY_EDITOR define not work as expected an
                         EditorGUILayout.HelpBox("Incremental compile is disabled: every compile recompiles all U# programs. Enable it to skip programs unaffected by the last source changes.", MessageType.Info);
                     }
 
-                    if (GUILayout.Button(new GUIContent("Clear U# Optimizer cache", "Delete Library/UdonSharpCache/UdonSharpIncrementalCache.json. The next compile rebuilds every program.")))
+                    if (GUILayout.Button(new GUIContent("Clear U# Optimizer cache", "Delete the U# Optimizer cache files. The next compile rebuilds every program.")))
                     {
                         UdonSharpIncrementalCache.ClearCache();
                     }

@@ -25,6 +25,9 @@ namespace UdonSharp.Compiler
         private const int CacheVersion = 5;
         private const string CachePath = "Library/UdonSharpCache/UdonSharpIncrementalCache.json";
         private const string LegacyCachePath = "Library/UdonSharpCache/DSHIncremental.json";
+        private const string AssemblyCachePath = "Library/UdonSharpCache/UdonSharpIncrementalAssembly.dll";
+        private const string AssemblyMetaPath = "Library/UdonSharpCache/UdonSharpIncrementalAssembly.json";
+        private const int AssemblyCacheVersion = 1;
 
         [Serializable]
         private class FileEntry
@@ -46,6 +49,20 @@ namespace UdonSharp.Compiler
             public int version;
             public List<FileEntry> files = new List<FileEntry>();
             public List<ProgramEntry> programs = new List<ProgramEntry>();
+        }
+
+        [Serializable]
+        private class FieldCacheEntry
+        {
+            public string path;
+            public string signature;
+        }
+
+        [Serializable]
+        private class AssemblyCacheMeta
+        {
+            public int version;
+            public List<FieldCacheEntry> fields = new List<FieldCacheEntry>();
         }
 
         private static Dictionary<string, string> _storedFiles;
@@ -404,6 +421,84 @@ namespace UdonSharp.Compiler
             }
         }
 
+        /// <summary>U#_OPT: returns a previously emitted assembly when every requested field signature still matches.</summary>
+        internal static bool TryGetCachedAssembly(Dictionary<string, string> signatures, out byte[] assemblyBytes)
+        {
+            assemblyBytes = null;
+
+            try
+            {
+                if (signatures == null || signatures.Count == 0 ||
+                    !File.Exists(AssemblyCachePath) || !File.Exists(AssemblyMetaPath))
+                    return false;
+
+                AssemblyCacheMeta meta = JsonUtility.FromJson<AssemblyCacheMeta>(File.ReadAllText(AssemblyMetaPath));
+                if (meta == null || meta.version != AssemblyCacheVersion || meta.fields == null)
+                    return false;
+
+                Dictionary<string, string> stored = new Dictionary<string, string>();
+                foreach (FieldCacheEntry entry in meta.fields)
+                {
+                    if (entry != null && !string.IsNullOrEmpty(entry.path) && entry.signature != null)
+                        stored[entry.path] = entry.signature;
+                }
+
+                foreach (KeyValuePair<string, string> pair in signatures)
+                {
+                    if (!stored.TryGetValue(pair.Key, out string storedSignature) || storedSignature != pair.Value)
+                        return false;
+                }
+
+                assemblyBytes = File.ReadAllBytes(AssemblyCachePath);
+                return assemblyBytes.Length > 0;
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning("[U# Optimizer] incremental assembly cache load failed: " + e.Message);
+                return false;
+            }
+        }
+
+        /// <summary>U#_OPT: merges field signatures and stores the emitted assembly for the next domain reload.</summary>
+        internal static void SaveCachedAssembly(byte[] assemblyBytes, Dictionary<string, string> signatures)
+        {
+            if (assemblyBytes == null || assemblyBytes.Length == 0 || signatures == null || signatures.Count == 0)
+                return;
+
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(AssemblyCachePath));
+
+                Dictionary<string, string> stored = new Dictionary<string, string>();
+                if (File.Exists(AssemblyMetaPath))
+                {
+                    AssemblyCacheMeta previous = JsonUtility.FromJson<AssemblyCacheMeta>(File.ReadAllText(AssemblyMetaPath));
+                    if (previous != null && previous.version == AssemblyCacheVersion && previous.fields != null)
+                    {
+                        foreach (FieldCacheEntry entry in previous.fields)
+                        {
+                            if (entry != null && !string.IsNullOrEmpty(entry.path) && entry.signature != null)
+                                stored[entry.path] = entry.signature;
+                        }
+                    }
+                }
+
+                foreach (KeyValuePair<string, string> pair in signatures)
+                    stored[pair.Key] = pair.Value;
+
+                AssemblyCacheMeta meta = new AssemblyCacheMeta { version = AssemblyCacheVersion };
+                foreach (KeyValuePair<string, string> pair in stored)
+                    meta.fields.Add(new FieldCacheEntry { path = pair.Key, signature = pair.Value });
+
+                File.WriteAllBytes(AssemblyCachePath, assemblyBytes);
+                File.WriteAllText(AssemblyMetaPath, JsonUtility.ToJson(meta));
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning("[U# Optimizer] incremental assembly cache save failed: " + e.Message);
+            }
+        }
+
         /// <summary>U#_OPT: deletes the incremental cache so the next compile starts from a clean state.</summary>
         public static void ClearCache()
         {
@@ -424,6 +519,18 @@ namespace UdonSharp.Compiler
                 if (File.Exists(LegacyCachePath))
                 {
                     File.Delete(LegacyCachePath);
+                    deleted = true;
+                }
+
+                if (File.Exists(AssemblyCachePath))
+                {
+                    File.Delete(AssemblyCachePath);
+                    deleted = true;
+                }
+
+                if (File.Exists(AssemblyMetaPath))
+                {
+                    File.Delete(AssemblyMetaPath);
                     deleted = true;
                 }
 
