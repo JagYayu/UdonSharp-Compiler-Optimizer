@@ -21,13 +21,14 @@
 | 最大的程序 emit | 59.5 s | 11.5 s |
 | 汇编这个程序的 UASM | 8.5 s | 5.4 s |
 
-1.0.2 增加了程序集缓存，并把增量过滤提前到 Roslyn Emit 之前。在一个更大的项目里：
+1.1 增加了程序集缓存，把增量过滤提前到 Roslyn Emit 之前，并在基类变化时让子类失效。在一个更大的项目里：
 
 - 无改动编译在过滤后直接返回，0.6–1.6 s（原先 8.1 s）
 - 只改方法时编译 1 个程序，7.7 s（原先 14.4 s），日志出现 "Roslyn Emit: skipped (cached assembly)"
 - 改字段默认值仍会重新 emit（17.2 s）
 - 全量编译 39.2 s
 - U# Bind 成为最慢的阶段，约 6.5 s
+- 修改基类会让所有 U# 子类重新编译（过滤测试选中 5/64），不再只依赖 UASM 里的依赖注释
 
 那次测试里的 53 个 .uasm 文件与打补丁前逐字节一致（SHA-256）。少数程序在 domain reload 后方法顺序会变，这是 U# 自身的非确定性，原版编译器也会出现。
 
@@ -77,7 +78,7 @@
 powershell -ExecutionPolicy Bypass -File ./scripts/install.ps1 -Project "D:/Path/To/YourUnityProject"
 ~~~
 
-脚本会检查 com.vrchat.worlds 是否为 3.10.6，把 7 个原始文件备份到 .backup/<timestamp>/，然后覆盖。
+脚本会检查 com.vrchat.worlds 是否为 3.10.6，把 7 个原始文件备份到 .backup/<timestamp>/，然后覆盖。脚本还会刷新这些文件的修改时间，确保 Unity 重新导入编译器，而不是继续使用旧的 UdonSharp.Editor.dll。
 
 方式 B，git patch：
 
@@ -172,7 +173,7 @@ dist/ 下的 7 个文件是 VRChat SDK - Worlds 3.10.6 的修改版，版权归 
 
 ## 版本
 
-- 当前版本：1.0.2
+- 当前版本：1.1
 - 基线：com.vrchat.worlds 3.10.6（Unity 2022.3.22f1）
 - 文件数：7（1 个新增）
-- Patch 大小：约 57 KB
+- Patch 大小：约 58 KB（59,151 字节）

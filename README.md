@@ -21,13 +21,14 @@ These numbers come from a large U# world. Your times will depend on the project 
 | Emit the largest program | 59.5 s | 11.5 s |
 | Assemble the largest program's UASM | 8.5 s | 5.4 s |
 
-Version 1.0.2 adds an assembly cache and moves the incremental filter before Roslyn Emit. On a larger project:
+Version 1.1 adds an assembly cache, moves the incremental filter before Roslyn Emit, and invalidates subclasses when a base class changes. On a larger project:
 
 - a compile with no changes returns after filtering in 0.6–1.6 s (8.1 s before)
 - a method-only edit compiles one program in 7.7 s (14.4 s before); the log shows "Roslyn Emit: skipped (cached assembly)"
 - changing a field default still emits from scratch (17.2 s)
 - a full compile takes 39.2 s
 - U# Bind is now the slowest phase, at about 6.5 s
+- editing a base class invalidates all of its U# subclasses (filter test: 5/64 selected), instead of relying only on UASM dependency comments
 
 The 53 .uasm files from that test matched the pre-patch output byte for byte (SHA-256). A few programs can emit methods in a different order after a domain reload; that is existing U# nondeterminism and also happens with the stock compiler.
 
@@ -77,7 +78,7 @@ Option A, script:
 powershell -ExecutionPolicy Bypass -File ./scripts/install.ps1 -Project "D:/Path/To/YourUnityProject"
 ~~~
 
-The script checks that com.vrchat.worlds is 3.10.6, copies the seven original files to .backup/<timestamp>/, then installs the patched files.
+The script checks that com.vrchat.worlds is 3.10.6, copies the seven original files to .backup/<timestamp>/, then installs the patched files. It also refreshes their timestamps so Unity reimports the compiler instead of keeping a stale UdonSharp.Editor.dll.
 
 Option B, git patch:
 
@@ -172,7 +173,7 @@ Use at your own risk. If you are a rights holder and want a file removed, open a
 
 ## Version
 
-- Current version: 1.0.2
+- Current version: 1.1
 - Baseline: com.vrchat.worlds 3.10.6 (Unity 2022.3.22f1)
 - Files: 7 (1 new)
-- Patch size: about 57 KB
+- Patch size: about 58 KB (59,151 bytes)
