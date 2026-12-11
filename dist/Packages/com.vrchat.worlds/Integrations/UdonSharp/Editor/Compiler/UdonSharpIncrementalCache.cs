@@ -14,8 +14,8 @@ namespace UdonSharp.Compiler
     ///
     /// Every program records which user types appear in its emitted Udon assembly ("# Calling" comments
     /// and extern symbol names). A program is only re-bound/re-emitted when the file declaring the
-    /// program changed, a file declaring one of those referenced types changed, a new file appeared or
-    /// a file was deleted (the last two fall back to a conservative full rebuild).
+    /// program changed, a file declaring one of those referenced types changed, a base type changed,
+    /// a new file appeared or a file was deleted (the last two fall back to a conservative full rebuild).
     /// </summary>
     internal static class UdonSharpIncrementalCache
     {
@@ -214,6 +214,38 @@ namespace UdonSharp.Compiler
         }
 
         /// <summary>
+        /// U#_OPT: true when one of the root type's base classes is declared by a changed file.
+        /// Base methods are inlined into the subclass program and do not necessarily leave a
+        /// "# Calling" comment, so the inheritance chain must be checked separately.
+        /// </summary>
+        private static bool HasChangedBaseType(INamedTypeSymbol type, HashSet<string> changedNames)
+        {
+            for (INamedTypeSymbol baseType = type == null ? null : type.BaseType;
+                 baseType != null;
+                 baseType = baseType.BaseType)
+            {
+                string fullName = BuildFullTypeName(baseType);
+                if (fullName.Length > 0 && changedNames.Contains(Sanitize(fullName)))
+                    return true;
+            }
+
+            return false;
+        }
+
+        private static string BuildFullTypeName(INamedTypeSymbol type)
+        {
+            List<string> parts = new List<string>();
+            for (INamedTypeSymbol current = type; current != null; current = current.ContainingType)
+                parts.Add(current.Name);
+
+            if (type.ContainingNamespace != null && !type.ContainingNamespace.IsGlobalNamespace)
+                parts.Add(type.ContainingNamespace.ToDisplayString());
+
+            parts.Reverse();
+            return string.Join(".", parts.ToArray());
+        }
+
+        /// <summary>
         /// Extracts the user types referenced by an emitted uasm file: extern symbols ("Type.___Member")
         /// and caller comments ("# Calling Type.Member("). User methods are inlined, but every call site
         /// keeps the original declaring type in its comment.
@@ -351,6 +383,9 @@ namespace UdonSharp.Compiler
                         }
                     }
                 }
+
+                if (!dirty && changedNames.Count > 0 && HasChangedBaseType(binding.Item1, changedNames))
+                    dirty = true;
 
                 if (dirty)
                     toCompile.Add(binding);

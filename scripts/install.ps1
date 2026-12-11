@@ -86,6 +86,8 @@ if ($Revert) {
 
         if (Test-Path $from) {
             Copy-Item -LiteralPath $from -Destination $to -Force
+            # Unity ignores a copied file whose timestamp is older than its last import.
+            (Get-Item -LiteralPath $to).LastWriteTime = Get-Date
             Write-Host "  restored $file"
         }
         else {
@@ -130,6 +132,8 @@ foreach ($file in $files) {
 
     New-Item -ItemType Directory -Path (Split-Path -Parent $to) -Force | Out-Null
     Copy-Item -LiteralPath $from -Destination $to -Force
+    # Unity only reimports when the patched file is newer than its last import.
+    (Get-Item -LiteralPath $to).LastWriteTime = Get-Date
     Write-Host "  patched  $file"
 }
 

@@ -1,19 +1,26 @@
 # Changelog
 
-## 1.0.2 — 2026-12-08
+## 1.1 — 2026-12-11
 
 ### Fixed / optimized
 - No-change compiles no longer pay Roslyn Emit. Semantic models, root discovery and `UdonSharpIncrementalCache.Filter(...)` now run first; when `rootTypesToCompile` is empty the compiler returns before emitting. Test project: **0.6–1.6 s** for `0/63` (was 8.1 s, dominated by a 7.3 s emit that produced nothing).
 - Method-only edits to field-safe U# behaviours can reuse the last Roslyn assembly instead of emitting it. The assembly and a per-type field signature are persisted in `Library/UdonSharpCache/UdonSharpIncrementalAssembly.dll` and `UdonSharpIncrementalAssembly.json`. Reuse requires every root to compile to have a constant/default field initializer throughout its base chain up to `UdonSharpBehaviour`, no explicit constructor, and an unchanged signature; otherwise the compiler emits normally. Test: `1/63` method-only edit **7.7 s** (was 14.4 s), with `Roslyn Emit: skipped (cached assembly)`; changing `delayInterval` from 1 to 2 correctly forced a fresh emit (17.2 s in the U# compile). U# Bind remains ~6.5 s and is now the dominant phase.
+- **Base-class edits invalidate subclasses.** The incremental filter now walks each root type's base chain and marks a program dirty when a changed file declares one of those base types. Base methods are inlined into the subclass UASM and do not always leave a `# Calling` dependency comment. Test: editing `ComponentSynchronized` selected **5/64** programs (`HealthComponent`, `ObjectComponent`, `PositionComponent`, `BeatComponent`, `ControllableComponent`) instead of 0. Cache schema and version remain 5.
 - **Clear U# Optimizer cache** now also deletes the assembly cache files.
 
 ### Changed
 - The incremental filter runs before Roslyn Emit; the main cache remains version 5 and the new assembly cache is version 1.
 - Both assembly cache files are disposable `Library/` artifacts; a missing or unreadable cache falls back to a normal emit.
+- `scripts/install.ps1` now refreshes the copied files' timestamps after install and revert, so Unity reimports the patched compiler instead of keeping a stale `UdonSharp.Editor.dll`.
 
 ### Verified
 - Test project: 63 U# programs. Full compile 39.2 s; no-change compile 0.6–1.6 s; method-only edit 7.7 s; field-default change 17.2 s.
 - Restoring the edited `BeatComponent.cs` returned it to 1,137 bytes / SHA-256 `8c0392ad586ff53e27b09dc3b354c5d68407a1c9459fa3a3fda097aab3be39f1`; the assembly cache signature recorded `delayInterval|int||1` again.
+- Base-class test: after fixing the test world's MoveAnimations WIP, changing `ComponentSynchronized` selected and recompiled the 5 subclasses normally. The earlier filter-only run also selected 5/64; cache schema remains 5.
+
+## 1.0.2 — 2026-12-08
+
+Published release. Tag v1.0.2 points at 3939116; the pre-Emit filter, assembly cache and base-class invalidation announced with this release ship in 1.1.
 
 ## 1.0.1 — 2026-12-05
 
