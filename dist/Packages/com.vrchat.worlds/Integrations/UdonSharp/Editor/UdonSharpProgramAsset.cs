@@ -285,17 +285,19 @@ namespace UdonSharp
         }
 
         /// <summary>
-        /// Compiles all U# programs in the project. If forceCompile is true, will skip checking for file changes to skip compile tasks
+        /// Compiles all U# programs in the project. A forced compile bypasses the incremental filter.
         /// </summary>
         /// <param name="forceCompile"></param>
         /// <param name="editorBuild"></param>
         [PublicAPI]
         public static void CompileAllCsPrograms(bool forceCompile = false, bool editorBuild = true)
         {
-            if (!forceCompile && !IsAnyScriptDirty())
-                return;
-
-            UdonSharpCompilerV1.Compile(new UdonSharpCompileOptions() { IsEditorBuild = editorBuild, IncrementalForceFullRecompile = forceCompile || !UdonSharpEditor.UdonSharpSettings.GetOrCreateSettings().enableIncrementalCompile }); // U#_OPT
+            // U#_OPT: a source-only fast path misses macro, target and output changes.
+            UdonSharpCompilerV1.Compile(new UdonSharpCompileOptions
+            {
+                IsEditorBuild = editorBuild,
+                IncrementalForceFullRecompile = forceCompile
+            });
         }
 
         private static UdonSharpProgramAsset[] _programAssetCache;

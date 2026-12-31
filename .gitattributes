@@ -7,3 +7,6 @@
 
 # Patches must stay byte-exact, never normalize them
 *.patch -text
+# Diff context and removed SDK lines must retain upstream spaces. tests/run.py
+# checks added source lines with git apply --check --whitespace=error on stock.
+patch/udonsharp-compile-opt.patch whitespace=-blank-at-eol

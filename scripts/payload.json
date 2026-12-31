@@ -1,0 +1,53 @@
+{
+  "version": "3.10.6",
+  "files": [
+    {
+      "path": "Compiler/Assembly/AssemblyModule.cs",
+      "stock": "4d846699486312991d5e6d4539fea5e0b702328191ca5090f5093fab67804f5a",
+      "v11": "9f750500c6102bd965e9b71fc598e6f3805d62b42ab47ff3690df4079865a77a",
+      "patched": "41aca5f4b5d1c3ea335df469cb31aebc9f0333a467b3d1020c5d67e1d4ec5cbf"
+    },
+    {
+      "path": "Compiler/CompilationContext.cs",
+      "stock": "df1c1a2cbf46312259d8cb6f0069e5322f4dbae020064f29da44eb83752dc328",
+      "v11": "61740a68b660ed346bd770811700b447ce714b1e3d85f974973f887c294eb517",
+      "patched": "63971428b73e9c6dfbf082766c3bb72b9024ba82f4e95d682b71456a1f003bcf"
+    },
+    {
+      "path": "Compiler/Emit/Value.cs",
+      "stock": "019f4021d6b39486665d3928c2d245164d14c2cf601f4f2b1b45789fa51efbe4",
+      "v11": "019f4021d6b39486665d3928c2d245164d14c2cf601f4f2b1b45789fa51efbe4",
+      "patched": "5c500d5c197b488b4c2f23dee72aabb96a5fe72001f71c339f922e77481c7c59"
+    },
+    {
+      "path": "Compiler/Emit/ValueTable.cs",
+      "stock": "1df2182167bee48ff3d9de54b2cabe5b86c0f55117dec3474a302eaa8fc46c27",
+      "v11": "87e9be7a8beb3b402ad49031b5dba614e10a25f53894b866cd54ffbefa5794f2",
+      "patched": "d6e0a5af3f54608778eb2f426bc2dbe38553d5426a4203e279e9df8ba085a856"
+    },
+    {
+      "path": "Compiler/UdonSharpCompilerV1.cs",
+      "stock": "6ebd7878495e3bfe3630c4c0bd09a861fc0b05c7ce596c2b4c128eb7461c218e",
+      "v11": "e0192d0b133b8403a523a9ea407e86d64c909b233a90543d12702934edf8f417",
+      "patched": "6f9a5228842daf25ad47ab53ea85bbe123bf51d63dd7c7ead9a4a7cda13ad426"
+    },
+    {
+      "path": "Compiler/UdonSharpIncrementalCache.cs",
+      "stock": null,
+      "v11": "5db9dae90bea7d16414023ac8d114a46be48b974253fb661df7ea1c2359fc086",
+      "patched": "044759a1c656f97538709444e2337783ea99227fd1a0cb398d50eb230e364d3d"
+    },
+    {
+      "path": "Editors/UdonSharpSettings.cs",
+      "stock": "c4b427fb168a932d0ae95dfa49001f06bab249e055a5a8cc112eeae275e072e7",
+      "v11": "8888799d60ce14cf860220508832d915a8c16d68ccafed70ba088ff88279b998",
+      "patched": "115c55da7f37325d9935b92662e1f5747aa23030b7bd9270e89df2f03fbfc8fc"
+    },
+    {
+      "path": "UdonSharpProgramAsset.cs",
+      "stock": "6edbf1919988ff4503918750d2b452c27d7931aaa3f93b2acc144f2968f405b0",
+      "v11": "9609912128ba6894afe1f2b631e6f6c19e3e73e588e28071d373036eedf19e44",
+      "patched": "eb8e2112c4521d290703ad7cd14767cc320db367e9558ee52e36324f01abf3ae"
+    }
+  ]
+}

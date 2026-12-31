@@ -1,0 +1,130 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using UdonSharp.Compiler.Emit;
+using UdonSharp.Compiler.Assembly;
+using UdonSharp.Compiler.Symbols;
+
+// Minimal consumers of the unmodified production Value and ValueTable sources.
+namespace UnityEngine { static class Mathf { public static int Max(int a,int b) => Math.Max(a,b); } }
+namespace UdonSharp { static class UdonSharpUtils { public static string UnmanglePropertyFieldName(string name) => name; } }
+namespace UdonSharp.Compiler.Symbols
+{
+    class Symbol { public string Name; }
+    class TypeSymbol : Symbol { public ExternTypeSymbol UdonType; }
+    class ExternTypeSymbol : TypeSymbol { public string ExternSignature="Test"; }
+    class LocalSymbol : Symbol { public TypeSymbol Type; }
+    class FieldSymbol : Symbol { public TypeSymbol Type; }
+}
+namespace UdonSharp.Compiler.Assembly
+{
+    class AssemblyModule
+    {
+        public List<string> Copies = new();
+        public void AddCommentTag(string s) {}
+        public void AddCopy(Value a,Value b) => Copies.Add(a.UniqueID);
+    }
+}
+namespace UdonSharp.Compiler.Emit
+{
+    class EmitContext
+    {
+        public ValueTable TopTable;
+        public AssemblyModule Module => TopTable.Module;
+        public Value CreateInternalValue(TypeSymbol type) => TopTable.CreateInternalValue(type);
+        public void AddOpenCow(Value.CowValueInternalTracker cow) {}
+    }
+}
+class ValueTests
+{
+    static int count;
+    static void Check(bool ok,string name)
+    {
+        if(!ok) throw new Exception("FAIL "+name);
+        count++;
+        Console.WriteLine("PASS "+name);
+    }
+    static int Main()
+    {
+        var module=new AssemblyModule();
+        var root=new ValueTable(module,null);
+        var child=new ValueTable(module,root);
+        root.AddChildTable(child);
+        var ctx=new EmitContext{TopTable=child};
+        var type=new ExternTypeSymbol(); type.UdonType=type;
+        var other=new ExternTypeSymbol(); other.UdonType=other;
+        var a=root.CreateParameterValue("a",type);
+        var b=root.CreateParameterValue("b",type);
+        var field=root.GetUserValue(new FieldSymbol{Name="field",Type=type});
+        using(var second=b.GetCowValue(ctx))
+        using(var first=a.GetCowValue(ctx))
+        using(var again=a.GetCowValue(ctx))
+        using(var last=field.GetCowValue(ctx))
+        {
+            child.DirtyAllValues();
+            Check(module.Copies.SequenceEqual(new[]{"a","b","field"}),"allocation order across nested scopes");
+            Check(first.Value==again.Value && first.Value!=a,"shared COW snapshot");
+            child.DirtyAllValues();
+            Check(module.Copies.Count==3,"repeated dirties copy once");
+            using(var newer=a.GetCowValue(ctx))
+            {
+                child.DirtyAllValues();
+                Check(newer.Value!=first.Value && module.Copies.Count==4,"reacquire after copy");
+            }
+        }
+        using(var released=a.GetCowValue(ctx)) {}
+        child.DirtyAllValues();
+        Check(module.Copies.Count==4,"release before dirty");
+        using(var prior=b.GetCowValue(ctx))
+        {
+            b.MarkDirty();
+            using(var next=b.GetCowValue(ctx))
+            {
+                child.DirtyAllValues();
+                Check(module.Copies.Count==6 && prior.Value!=next.Value,"direct write then reacquire in same batch");
+            }
+        }
+        var local=child.GetUserValue(new LocalSymbol{Name="loc",Type=type});
+        var temp=child.CreateInternalValue(type);
+        var constant=child.GetConstantValue(type,42);
+        using(var i=temp.GetCowValue(ctx))
+        using(var j=local.GetCowValue(ctx))
+        using(var k=constant.GetCowValue(ctx))
+        {
+            child.DirtyAllValues();
+            Check(module.Copies.Count==6,"constants locals and temporaries stay untouched");
+        }
+        Check(root.GetConstantValue(type,42)==constant && root.GetConstantValue(other,42)!=constant,"constant cache respects type identity");
+        Check(root.GetConstantValue(type,42L)!=constant,"boxed numeric type");
+        Check(root.GetConstantValue(type,"x")==child.GetConstantValue(type,new string('x',1)),"equal strings");
+        Check(root.GetConstantValue(type,double.NaN)==root.GetConstantValue(type,double.NaN),"NaN cache");
+        Check(root.GetConstantValue(type,-0.0)==root.GetConstantValue(type,0.0),"signed zero matches SDK equality");
+        Check(root.GetUdonThisValue(other)==root.GetConstantValue(other,null),"null and this fallback");
+        var sibling=new ValueTable(module,root);
+        root.AddChildTable(sibling);
+        sibling.CreateInternalValue(type);
+        var values=root.GetAllUniqueChildValues();
+        Check(values.Select(v=>v.UniqueID).Distinct().Count()==values.Count && values.Contains(temp),
+              "first value retained across siblings");
+        // Deterministic stress check against the original second-pass order.
+        var vars=Enumerable.Range(0,4096).Select(n=>root.CreateParameterValue("p"+n,type)).ToArray();
+        var random=new Random(8317);
+        for(int i=0;i<256;i++) {
+            module.Copies.Clear();
+            var keep=new List<Value.CowValue>();
+            var expected=new SortedSet<int>();
+            for(int j=0;j<32;j++) {
+                int id=random.Next(vars.Length);
+                var cow=vars[id].GetCowValue(ctx);
+                if(j%3==0) cow.Dispose();
+                else {keep.Add(cow);expected.Add(id);}
+            }
+            child.DirtyAllValues();
+            if (!module.Copies.SequenceEqual(expected.Select(n=>"p"+n)))throw new Exception("COW order "+i);
+            foreach(var cow in keep)cow.Dispose();
+        }
+        Check(true,"256 randomized copy rounds");
+        Console.WriteLine("Value checks: "+count);
+        return 0;
+    }
+}

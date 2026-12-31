@@ -43,8 +43,8 @@ namespace UdonSharp.Compiler.Emit
 
         private HashSet<string> _nameCollisionCheckSet;
 
-        // U#_OPT: values that DirtyAllValues can dirty; constants/locals/internals are always skipped there
-        private List<Value> _dirtyableValues;
+        // U#_OPT: only trackers opened since the previous flush can need a copy.
+        private List<Value> _pendingCows;
 
         // U#_OPT: memoized constant lookup instead of a linear scan over every global value
         private Dictionary<ConstantLookupKey, Value> _constantValueCache;
@@ -133,16 +133,22 @@ namespace UdonSharp.Compiler.Emit
             if (cache.TryGetValue(key, out foundValue))
                 return foundValue;
 
-            // U#_OPT: fallback for values whose hash/equals do not round-trip consistently
-            foreach (Value globalValue in GlobalTable._values)
+            // Primitive and string constants are immutable and inserted through this
+            // dictionary. Keep the SDK equality scan for null (also UdonThis) and
+            // objects whose equality and hash implementations may disagree.
+            if (!(value is string || value is int || value is bool || value is uint ||
+                  value is long || value is ulong || value is char || value is byte ||
+                  value is sbyte || value is short || value is ushort || value is float ||
+                  value is double || value is decimal))
             {
-                if ((globalValue.Flags & Value.ValueFlags.Constant) != 0 &&
-                    ReferenceEquals(globalValue.UserType, type) &&
-                    ((value == null && globalValue.DefaultValue == null) ||
-                     (globalValue.DefaultValue != null && globalValue.DefaultValue.Equals(value))))
+                foreach (Value globalValue in GlobalTable._values)
                 {
-                    cache[key] = globalValue;
-                    return globalValue;
+                    if (globalValue.IsConstant && ReferenceEquals(globalValue.UserType, type) &&
+                        Equals(globalValue.DefaultValue, value))
+                    {
+                        cache[key] = globalValue;
+                        return globalValue;
+                    }
                 }
             }
 
@@ -329,53 +335,29 @@ namespace UdonSharp.Compiler.Emit
             
             Value newVal = new Value(this, GetUniqueValueName(type, flags, name), type, flags);
             
+            newVal.TableIndex = _values.Count;
             _values.Add(newVal);
-
-            // U#_OPT: keep a compact list of the values DirtyAllValues would not skip
-            if ((flags & (Value.ValueFlags.Constant | Value.ValueFlags.Local | Value.ValueFlags.Internal | Value.ValueFlags.InternalGlobal)) == 0)
-            {
-                if (_dirtyableValues == null)
-                    _dirtyableValues = new List<Value>();
-
-                _dirtyableValues.Add(newVal);
-            }
-
             return newVal;
         }
 
+        // Collect in original depth-first allocation order. Nested lists and sets
+        // per lexical scope needlessly rehashed the same symbols at every level.
         public List<Value> GetAllUniqueChildValues()
         {
-            List<Value> foundValues = new List<Value>();
+            var found = new List<Value>();
+            CollectValues(found, new HashSet<string>(StringComparer.Ordinal));
+            return found;
+        }
 
-            if (_initialized)
-            {
-                HashSet<string> uniqueNameSet = new HashSet<string>();
-
-                foreach (Value value in _values)
-                {
-                    if (!uniqueNameSet.Contains(value.UniqueID))
-                    {
-                        foundValues.Add(value);
-                        uniqueNameSet.Add(value.UniqueID);
-                    }
-                }
-
-                foreach (ValueTable valueTable in _childTables)
-                {
-                    List<Value> childSymbols = valueTable.GetAllUniqueChildValues();
-
-                    foreach (Value childValue in childSymbols)
-                    {
-                        if (!uniqueNameSet.Contains(childValue.UniqueID))
-                        {
-                            foundValues.Add(childValue);
-                            uniqueNameSet.Add(childValue.UniqueID);
-                        }
-                    }
-                }
-            }
-
-            return foundValues;
+        private void CollectValues(List<Value> found, HashSet<string> names)
+        {
+            if (!_initialized)
+                return;
+            foreach (var value in _values)
+                if (names.Add(value.UniqueID))
+                    found.Add(value);
+            foreach (var child in _childTables)
+                child.CollectValues(found, names);
         }
 
         private List<ValueTable> GetAllChildValueTables()
@@ -417,22 +399,32 @@ namespace UdonSharp.Compiler.Emit
             }
         }
 
+        internal void TrackCow(Value value)
+        {
+            if (value.PendingDirty || value.IsConstant || value.IsLocal || value.IsInternal)
+                return;
+
+            value.PendingDirty = true;
+            (_pendingCows ??= new List<Value>()).Add(value);
+        }
+
         public void DirtyAllValues()
         {
-            ValueTable currentTable = this;
-
-            while (currentTable != null)
+            for (var table = this; table != null; table = table.ParentTable)
             {
-                List<Value> dirtyableValues = currentTable._dirtyableValues; // U#_OPT: skip constants/locals/internals entirely
-
-                if (dirtyableValues != null)
+                var pending = table._pendingCows;
+                if (pending == null || pending.Count == 0)
+                    continue;
+                // Registration order is expression order. Copies and their temporary
+                // names must still be allocated in the SDK's original table order.
+                if (pending.Count > 1)
+                    pending.Sort((x, y) => x.TableIndex.CompareTo(y.TableIndex));
+                foreach (var value in pending)
                 {
-                    int count = dirtyableValues.Count; // dirtying does not add values; keep the old ToArray() snapshot semantics
-                    for (int i = 0; i < count; i++)
-                        dirtyableValues[i].MarkDirty();
+                    value.PendingDirty = false;
+                    value.MarkDirty();
                 }
-
-                currentTable = currentTable.ParentTable;
+                pending.Clear();
             }
         }
     }

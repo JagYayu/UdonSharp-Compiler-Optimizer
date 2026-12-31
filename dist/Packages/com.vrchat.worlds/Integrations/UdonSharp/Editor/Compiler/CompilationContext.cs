@@ -44,6 +44,7 @@ namespace UdonSharp.Compiler
         public string assembly;
         internal bool incrementalSkipped; // U#_OPT
         internal bool hasSerializedProgram; // U#_OPT
+        internal string programIdentity; // U#_OPT
     }
     
     internal class CompilationContext
@@ -94,9 +95,28 @@ namespace UdonSharp.Compiler
         
         public ModuleBinding[] ModuleBindings { get; private set; }
 
-        internal readonly Dictionary<string, string> SourceFingerprints = new Dictionary<string, string>(); // U#_OPT
-        internal HashSet<string> IncrementalPrograms; // U#_OPT
+        internal string IncrementalSnapshot; // U#_OPT
+        internal int IncrementalEpoch; // U#_OPT
         internal int IncrementalSkippedCount; // U#_OPT
+        internal bool IncrementalBindAll;
+
+        // Bind first: a call on one behaviour may require a non-public
+        // method on every sibling sharing the declaration, including on undo.
+        internal string ReferenceExports((INamedTypeSymbol, ModuleBinding) root)
+        {
+            var names = new List<string>();
+            var binder = root.Item2.binding;
+            var sdk = binder.GetTypeSymbol(typeof(UdonSharpBehaviour));
+            for (var type = binder.GetTypeSymbol(root.Item1); type != sdk; type = type.BaseType)
+            {
+                foreach (var method in type.GetMembers<UdonSharpBehaviourMethodSymbol>(binder))
+                    if (method.NeedsExportFromReference && !method.IsStatic &&
+                        method.RoslynSymbol.DeclaredAccessibility != Accessibility.Public)
+                        names.Add(method.RoslynSymbol.ToDisplayString(SymbolDisplayFormat.CSharpErrorMessageFormat));
+            }
+            names.Sort(StringComparer.Ordinal);
+            return string.Join("\n", names);
+        }
         
         private ConcurrentDictionary<ITypeSymbol, TypeSymbol> _typeSymbolLookup = new ConcurrentDictionary<ITypeSymbol, TypeSymbol>();
 
@@ -216,19 +236,10 @@ namespace UdonSharp.Compiler
             public List<string> Defines { get; } = new();
         }
         
-        private static Dictionary<string, IEnumerable<ScriptAssembly>> _builtScriptCache = new Dictionary<string, IEnumerable<ScriptAssembly>>();
-
-        private static string GetBuildAssemblyCacheKey(bool isEditorBuild, BuildTarget buildTarget)
-        {
-            return $"{buildTarget}_{(isEditorBuild ? "editor" : "runtime")}";
-        }
-
         public static IEnumerable<ScriptAssembly> GetBuildAssemblies(bool isEditorBuild, BuildTarget buildTarget)
         {
-            string cacheKey = GetBuildAssemblyCacheKey(isEditorBuild, buildTarget);
-            if (_builtScriptCache.TryGetValue(cacheKey, out var cachedPaths))
-                return cachedPaths;
-            
+            // U#_OPT: targets alone do not identify the active defines or source list.
+            // Refresh once per compile so the filter sees changes without a domain reload.
             List<ScriptAssembly> scriptAssemblies = new List<ScriptAssembly>();
 
             foreach (UnityEditor.Compilation.Assembly asm in CompilationPipeline.GetAssemblies(isEditorBuild ? AssembliesType.Editor : AssembliesType.PlayerWithoutTestAssemblies))
@@ -249,7 +260,7 @@ namespace UdonSharp.Compiler
                 }
             }
             
-            _builtScriptCache.Add(cacheKey, scriptAssemblies);
+            _scriptPathCache[isEditorBuild] = scriptAssemblies.SelectMany(a => a.SourceFiles).Distinct().ToArray();
 
             return scriptAssemblies;
         }
@@ -280,7 +291,6 @@ namespace UdonSharp.Compiler
         internal static void ResetAssemblyCaches()
         {
             _scriptPathCache.Clear();
-            _builtScriptCache.Clear();
             _udonSharpAssemblyNames = null;
             CompilerUdonInterface.ResetAssemblyCache(); 
         }

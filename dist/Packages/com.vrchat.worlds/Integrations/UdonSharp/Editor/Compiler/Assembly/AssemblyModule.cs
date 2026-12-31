@@ -167,10 +167,8 @@ namespace UdonSharp.Compiler.Assembly
         }
         #endregion
 
-        private void BuildDataBlock(StringBuilder builder)
+        private void BuildDataBlock(StringBuilder builder, List<Value> allValues)
         {
-            List<Value> allValues = RootTable.GetAllUniqueChildValues();
-
             builder.Append(".data_start\n");
 
             foreach (Value value in allValues)
@@ -218,20 +216,22 @@ namespace UdonSharp.Compiler.Assembly
             builder.Append(".code_end\n");
         }
         
-        public string BuildUasmStr()
+        public string BuildUasmStr() => BuildUasmFromValues(RootTable.GetAllUniqueChildValues());
+
+        internal string BuildUasmFromValues(List<Value> allValues)
         {
             StringBuilder uasmBuilder = new StringBuilder(_instructions.Count * 48 + 4096); // U#_OPT: preallocate to avoid repeated 41MB buffer growth
             
-            BuildDataBlock(uasmBuilder);
+            BuildDataBlock(uasmBuilder, allValues);
             BuildInstructionUasm(uasmBuilder);
 
             return uasmBuilder.ToString();
         }
 
-        public uint GetHeapSize()
-        {
-            int heapValCount = RootTable.GetAllUniqueChildValues().Count;
+        public uint GetHeapSize() => GetHeapSizeForCount(RootTable.GetAllUniqueChildValues().Count);
 
+        internal uint GetHeapSizeForCount(int heapValCount)
+        {
             HashSet<string> uniqueExternCount = new HashSet<string>();
             
             foreach (AssemblyInstruction instruction in _instructions)

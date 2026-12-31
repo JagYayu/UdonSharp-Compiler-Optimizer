@@ -1,5 +1,5 @@
 diff --git a/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/Assembly/AssemblyModule.cs b/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/Assembly/AssemblyModule.cs
-index 9ef29ad..0d615b4 100644
+index 9ef29ad..de3a555 100644
 --- a/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/Assembly/AssemblyModule.cs
 +++ b/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/Assembly/AssemblyModule.cs
 @@ -1,4 +1,4 @@
@@ -8,17 +8,49 @@ index 9ef29ad..0d615b4 100644
  using System;
  using System.Collections.Generic;
  using System.Text;
-@@ -220,7 +220,7 @@ namespace UdonSharp.Compiler.Assembly
+@@ -167,10 +167,8 @@ namespace UdonSharp.Compiler.Assembly
+         }
+         #endregion
+ 
+-        private void BuildDataBlock(StringBuilder builder)
++        private void BuildDataBlock(StringBuilder builder, List<Value> allValues)
+         {
+-            List<Value> allValues = RootTable.GetAllUniqueChildValues();
+-
+             builder.Append(".data_start\n");
+ 
+             foreach (Value value in allValues)
+@@ -218,20 +216,22 @@ namespace UdonSharp.Compiler.Assembly
+             builder.Append(".code_end\n");
+         }
          
-         public string BuildUasmStr()
+-        public string BuildUasmStr()
++        public string BuildUasmStr() => BuildUasmFromValues(RootTable.GetAllUniqueChildValues());
++
++        internal string BuildUasmFromValues(List<Value> allValues)
          {
 -            StringBuilder uasmBuilder = new StringBuilder();
 +            StringBuilder uasmBuilder = new StringBuilder(_instructions.Count * 48 + 4096); // U#_OPT: preallocate to avoid repeated 41MB buffer growth
              
-             BuildDataBlock(uasmBuilder);
+-            BuildDataBlock(uasmBuilder);
++            BuildDataBlock(uasmBuilder, allValues);
              BuildInstructionUasm(uasmBuilder);
+ 
+             return uasmBuilder.ToString();
+         }
+ 
+-        public uint GetHeapSize()
+-        {
+-            int heapValCount = RootTable.GetAllUniqueChildValues().Count;
++        public uint GetHeapSize() => GetHeapSizeForCount(RootTable.GetAllUniqueChildValues().Count);
+ 
++        internal uint GetHeapSizeForCount(int heapValCount)
++        {
+             HashSet<string> uniqueExternCount = new HashSet<string>();
+             
+             foreach (AssemblyInstruction instruction in _instructions)
 diff --git a/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/CompilationContext.cs b/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/CompilationContext.cs
-index 3ae329a..7b43dee 100644
+index 3ae329a..a689301 100644
 --- a/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/CompilationContext.cs
 +++ b/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/CompilationContext.cs
 @@ -1,4 +1,4 @@
@@ -27,28 +59,110 @@ index 3ae329a..7b43dee 100644
  using System;
  using Microsoft.CodeAnalysis;
  using Microsoft.CodeAnalysis.CSharp;
-@@ -42,6 +42,8 @@ namespace UdonSharp.Compiler
+@@ -42,6 +42,9 @@ namespace UdonSharp.Compiler
          public MonoScript programScript;
          public BindContext binding;
          public string assembly;
 +        internal bool incrementalSkipped; // U#_OPT
 +        internal bool hasSerializedProgram; // U#_OPT
++        internal string programIdentity; // U#_OPT
      }
      
      internal class CompilationContext
-@@ -91,6 +93,10 @@ namespace UdonSharp.Compiler
+@@ -91,6 +94,29 @@ namespace UdonSharp.Compiler
          public ConcurrentBag<CompileDiagnostic> Diagnostics { get; } = new ConcurrentBag<CompileDiagnostic>();
          
          public ModuleBinding[] ModuleBindings { get; private set; }
 +
-+        internal readonly Dictionary<string, string> SourceFingerprints = new Dictionary<string, string>(); // U#_OPT
-+        internal HashSet<string> IncrementalPrograms; // U#_OPT
++        internal string IncrementalSnapshot; // U#_OPT
++        internal int IncrementalEpoch; // U#_OPT
 +        internal int IncrementalSkippedCount; // U#_OPT
++        internal bool IncrementalBindAll;
++
++        // Bind first: a call on one behaviour may require a non-public
++        // method on every sibling sharing the declaration, including on undo.
++        internal string ReferenceExports((INamedTypeSymbol, ModuleBinding) root)
++        {
++            var names = new List<string>();
++            var binder = root.Item2.binding;
++            var sdk = binder.GetTypeSymbol(typeof(UdonSharpBehaviour));
++            for (var type = binder.GetTypeSymbol(root.Item1); type != sdk; type = type.BaseType)
++            {
++                foreach (var method in type.GetMembers<UdonSharpBehaviourMethodSymbol>(binder))
++                    if (method.NeedsExportFromReference && !method.IsStatic &&
++                        method.RoslynSymbol.DeclaredAccessibility != Accessibility.Public)
++                        names.Add(method.RoslynSymbol.ToDisplayString(SymbolDisplayFormat.CSharpErrorMessageFormat));
++            }
++            names.Sort(StringComparer.Ordinal);
++            return string.Join("\n", names);
++        }
          
          private ConcurrentDictionary<ITypeSymbol, TypeSymbol> _typeSymbolLookup = new ConcurrentDictionary<ITypeSymbol, TypeSymbol>();
  
+@@ -210,19 +236,10 @@ namespace UdonSharp.Compiler
+             public List<string> Defines { get; } = new();
+         }
+         
+-        private static Dictionary<string, IEnumerable<ScriptAssembly>> _builtScriptCache = new Dictionary<string, IEnumerable<ScriptAssembly>>();
+-
+-        private static string GetBuildAssemblyCacheKey(bool isEditorBuild, BuildTarget buildTarget)
+-        {
+-            return $"{buildTarget}_{(isEditorBuild ? "editor" : "runtime")}";
+-        }
+-
+         public static IEnumerable<ScriptAssembly> GetBuildAssemblies(bool isEditorBuild, BuildTarget buildTarget)
+         {
+-            string cacheKey = GetBuildAssemblyCacheKey(isEditorBuild, buildTarget);
+-            if (_builtScriptCache.TryGetValue(cacheKey, out var cachedPaths))
+-                return cachedPaths;
+-            
++            // U#_OPT: targets alone do not identify the active defines or source list.
++            // Refresh once per compile so the filter sees changes without a domain reload.
+             List<ScriptAssembly> scriptAssemblies = new List<ScriptAssembly>();
+ 
+             foreach (UnityEditor.Compilation.Assembly asm in CompilationPipeline.GetAssemblies(isEditorBuild ? AssembliesType.Editor : AssembliesType.PlayerWithoutTestAssemblies))
+@@ -243,7 +260,7 @@ namespace UdonSharp.Compiler
+                 }
+             }
+             
+-            _builtScriptCache.Add(cacheKey, scriptAssemblies);
++            _scriptPathCache[isEditorBuild] = scriptAssemblies.SelectMany(a => a.SourceFiles).Distinct().ToArray();
+ 
+             return scriptAssemblies;
+         }
+@@ -274,7 +291,6 @@ namespace UdonSharp.Compiler
+         internal static void ResetAssemblyCaches()
+         {
+             _scriptPathCache.Clear();
+-            _builtScriptCache.Clear();
+             _udonSharpAssemblyNames = null;
+             CompilerUdonInterface.ResetAssemblyCache(); 
+         }
+diff --git a/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/Emit/Value.cs b/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/Emit/Value.cs
+index d184389..a26a84c 100644
+--- a/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/Emit/Value.cs
++++ b/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/Emit/Value.cs
+@@ -94,6 +94,10 @@ namespace UdonSharp.Compiler.Emit
+         private ValueTable _parentTable;
+         private CowValueInternalTracker _cowTracker;
+ 
++        // U#_OPT: a tracked value belongs to exactly one allocation table.
++        internal int TableIndex;
++        internal bool PendingDirty;
++
+         public bool HasCOWReferences()
+         {
+             return _cowTracker != null && _cowTracker.ReferenceCount > 0;
+@@ -164,6 +168,7 @@ namespace UdonSharp.Compiler.Emit
+             }
+ 
+             _cowTracker = new CowValueInternalTracker(context, this);
++            _parentTable.TrackCow(this); // U#_OPT: register before returning the first reference
+             return new CowValue(_cowTracker);
+         }
+ 
 diff --git a/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/Emit/ValueTable.cs b/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/Emit/ValueTable.cs
-index 3e6102f..6ac7f09 100644
+index 3e6102f..7d88d23 100644
 --- a/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/Emit/ValueTable.cs
 +++ b/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/Emit/ValueTable.cs
 @@ -1,4 +1,4 @@
@@ -61,8 +175,8 @@ index 3e6102f..6ac7f09 100644
  
          private HashSet<string> _nameCollisionCheckSet;
  
-+        // U#_OPT: values that DirtyAllValues can dirty; constants/locals/internals are always skipped there
-+        private List<Value> _dirtyableValues;
++        // U#_OPT: only trackers opened since the previous flush can need a copy.
++        private List<Value> _pendingCows;
 +
 +        // U#_OPT: memoized constant lookup instead of a linear scan over every global value
 +        private Dictionary<ConstantLookupKey, Value> _constantValueCache;
@@ -123,13 +237,18 @@ index 3e6102f..6ac7f09 100644
  
                  _userValues = new Dictionary<Symbol, Value>();
  
-@@ -84,6 +120,20 @@ namespace UdonSharp.Compiler.Emit
+@@ -84,20 +120,42 @@ namespace UdonSharp.Compiler.Emit
  
          public Value GetConstantValue(TypeSymbol type, object value, string debugName = null)
          {
+-            foreach (Value globalValue in GlobalTable._values)
 +            Dictionary<ConstantLookupKey, Value> cache = GlobalTable._constantValueCache; // U#_OPT
 +            if (cache == null)
-+            {
+             {
+-                if ((globalValue.Flags & Value.ValueFlags.Constant) != 0 &&
+-                    ReferenceEquals(globalValue.UserType, type) &&
+-                    ((value == null && globalValue.DefaultValue == null) ||
+-                     (globalValue.DefaultValue != null && globalValue.DefaultValue.Equals(value))))
 +                cache = new Dictionary<ConstantLookupKey, Value>();
 +                GlobalTable._constantValueCache = cache;
 +            }
@@ -140,19 +259,26 @@ index 3e6102f..6ac7f09 100644
 +            if (cache.TryGetValue(key, out foundValue))
 +                return foundValue;
 +
-+            // U#_OPT: fallback for values whose hash/equals do not round-trip consistently
-             foreach (Value globalValue in GlobalTable._values)
-             {
-                 if ((globalValue.Flags & Value.ValueFlags.Constant) != 0 &&
-@@ -91,6 +141,7 @@ namespace UdonSharp.Compiler.Emit
-                     ((value == null && globalValue.DefaultValue == null) ||
-                      (globalValue.DefaultValue != null && globalValue.DefaultValue.Equals(value))))
++            // Primitive and string constants are immutable and inserted through this
++            // dictionary. Keep the SDK equality scan for null (also UdonThis) and
++            // objects whose equality and hash implementations may disagree.
++            if (!(value is string || value is int || value is bool || value is uint ||
++                  value is long || value is ulong || value is char || value is byte ||
++                  value is sbyte || value is short || value is ushort || value is float ||
++                  value is double || value is decimal))
++            {
++                foreach (Value globalValue in GlobalTable._values)
                  {
-+                    cache[key] = globalValue;
-                     return globalValue;
+-                    return globalValue;
++                    if (globalValue.IsConstant && ReferenceEquals(globalValue.UserType, type) &&
++                        Equals(globalValue.DefaultValue, value))
++                    {
++                        cache[key] = globalValue;
++                        return globalValue;
++                    }
                  }
              }
-@@ -98,6 +149,7 @@ namespace UdonSharp.Compiler.Emit
+ 
              Value constVal = GlobalTable.CreateValueInternal(type, null, Value.ValueFlags.Constant, debugName);
  
              constVal.DefaultValue = value;
@@ -160,7 +286,7 @@ index 3e6102f..6ac7f09 100644
  
              return constVal;
          }
-@@ -182,6 +234,31 @@ namespace UdonSharp.Compiler.Emit
+@@ -182,6 +240,31 @@ namespace UdonSharp.Compiler.Emit
              return newValue;
          }
  
@@ -192,7 +318,7 @@ index 3e6102f..6ac7f09 100644
          private string GetUniqueValueName(TypeSymbol type, Value.ValueFlags flags, string symbolName)
          {
              string uniqueName;
-@@ -225,7 +302,7 @@ namespace UdonSharp.Compiler.Emit
+@@ -225,7 +308,7 @@ namespace UdonSharp.Compiler.Emit
                  
                  string valueName = $"__{namePrefix}{(symbolName != null ? $"{symbolName}_" : "")}{type.UdonType.ExternSignature}";
  
@@ -201,7 +327,7 @@ index 3e6102f..6ac7f09 100644
                  {
                      _uniqueIDTracker.Add(valueName, 0);
                  }
-@@ -235,7 +312,7 @@ namespace UdonSharp.Compiler.Emit
+@@ -235,7 +318,7 @@ namespace UdonSharp.Compiler.Emit
                  _uniqueIDTracker[valueName] = counter + 1;
              }
  
@@ -210,48 +336,117 @@ index 3e6102f..6ac7f09 100644
                  throw new InvalidOperationException($"Cannot allocate a symbol with the same name twice: {uniqueName}");
  
              _nameCollisionCheckSet.Add(uniqueName);
-@@ -254,6 +331,15 @@ namespace UdonSharp.Compiler.Emit
+@@ -252,44 +335,29 @@ namespace UdonSharp.Compiler.Emit
              
+             Value newVal = new Value(this, GetUniqueValueName(type, flags, name), type, flags);
+             
++            newVal.TableIndex = _values.Count;
              _values.Add(newVal);
- 
-+            // U#_OPT: keep a compact list of the values DirtyAllValues would not skip
-+            if ((flags & (Value.ValueFlags.Constant | Value.ValueFlags.Local | Value.ValueFlags.Internal | Value.ValueFlags.InternalGlobal)) == 0)
-+            {
-+                if (_dirtyableValues == null)
-+                    _dirtyableValues = new List<Value>();
-+
-+                _dirtyableValues.Add(newVal);
-+            }
-+
+-
              return newVal;
          }
  
-@@ -337,17 +423,13 @@ namespace UdonSharp.Compiler.Emit
++        // Collect in original depth-first allocation order. Nested lists and sets
++        // per lexical scope needlessly rehashed the same symbols at every level.
+         public List<Value> GetAllUniqueChildValues()
+         {
+-            List<Value> foundValues = new List<Value>();
+-
+-            if (_initialized)
+-            {
+-                HashSet<string> uniqueNameSet = new HashSet<string>();
+-
+-                foreach (Value value in _values)
+-                {
+-                    if (!uniqueNameSet.Contains(value.UniqueID))
+-                    {
+-                        foundValues.Add(value);
+-                        uniqueNameSet.Add(value.UniqueID);
+-                    }
+-                }
+-
+-                foreach (ValueTable valueTable in _childTables)
+-                {
+-                    List<Value> childSymbols = valueTable.GetAllUniqueChildValues();
+-
+-                    foreach (Value childValue in childSymbols)
+-                    {
+-                        if (!uniqueNameSet.Contains(childValue.UniqueID))
+-                        {
+-                            foundValues.Add(childValue);
+-                            uniqueNameSet.Add(childValue.UniqueID);
+-                        }
+-                    }
+-                }
+-            }
++            var found = new List<Value>();
++            CollectValues(found, new HashSet<string>(StringComparer.Ordinal));
++            return found;
++        }
  
-             while (currentTable != null)
+-            return foundValues;
++        private void CollectValues(List<Value> found, HashSet<string> names)
++        {
++            if (!_initialized)
++                return;
++            foreach (var value in _values)
++                if (names.Add(value.UniqueID))
++                    found.Add(value);
++            foreach (var child in _childTables)
++                child.CollectValues(found, names);
+         }
+ 
+         private List<ValueTable> GetAllChildValueTables()
+@@ -331,26 +399,32 @@ namespace UdonSharp.Compiler.Emit
+             }
+         }
+ 
+-        public void DirtyAllValues()
++        internal void TrackCow(Value value)
+         {
+-            ValueTable currentTable = this;
++            if (value.PendingDirty || value.IsConstant || value.IsLocal || value.IsInternal)
++                return;
+ 
+-            while (currentTable != null)
++            value.PendingDirty = true;
++            (_pendingCows ??= new List<Value>()).Add(value);
++        }
++
++        public void DirtyAllValues()
++        {
++            for (var table = this; table != null; table = table.ParentTable)
              {
 -                if (currentTable._values != null)
--                {
++                var pending = table._pendingCows;
++                if (pending == null || pending.Count == 0)
++                    continue;
++                // Registration order is expression order. Copies and their temporary
++                // names must still be allocated in the SDK's original table order.
++                if (pending.Count > 1)
++                    pending.Sort((x, y) => x.TableIndex.CompareTo(y.TableIndex));
++                foreach (var value in pending)
+                 {
 -                    Value[] iterationArray = currentTable._values.ToArray(); // Needed since dirtying can modify the _values list
 -                    
 -                    foreach (Value val in iterationArray)
 -                    {
 -                        if (val.IsConstant || val.IsLocal || val.IsInternal)
 -                            continue;
-+                List<Value> dirtyableValues = currentTable._dirtyableValues; // U#_OPT: skip constants/locals/internals entirely
- 
+-
 -                        val.MarkDirty();
 -                    }
-+                if (dirtyableValues != null)
-+                {
-+                    int count = dirtyableValues.Count; // dirtying does not add values; keep the old ToArray() snapshot semantics
-+                    for (int i = 0; i < count; i++)
-+                        dirtyableValues[i].MarkDirty();
++                    value.PendingDirty = false;
++                    value.MarkDirty();
                  }
- 
-                 currentTable = currentTable.ParentTable;
+-
+-                currentTable = currentTable.ParentTable;
++                pending.Clear();
+             }
+         }
+     }
 diff --git a/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/UdonSharpCompilerV1.cs b/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/UdonSharpCompilerV1.cs
-index 6552c3d..1c4e26f 100644
+index 6552c3d..ddc93dc 100644
 --- a/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/UdonSharpCompilerV1.cs
 +++ b/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/UdonSharpCompilerV1.cs
 @@ -1,4 +1,4 @@
@@ -260,37 +455,81 @@ index 6552c3d..1c4e26f 100644
  // #define SINGLE_THREAD_BUILD
  
  using System;
-@@ -6,9 +6,11 @@ using System.Collections.Concurrent;
- using System.Collections.Generic;
- using System.Diagnostics;
- using System.Diagnostics.CodeAnalysis;
-+using System.Globalization;
- using System.IO;
- using System.Linq;
- using System.Reflection;
-+using System.Text;
- using System.Threading;
- using System.Threading.Tasks;
- using JetBrains.Annotations;
-@@ -43,6 +45,7 @@ namespace UdonSharp.Compiler
+@@ -43,6 +43,8 @@ namespace UdonSharp.Compiler
          // public bool BuildDebugInfo { get; set; } = true;
          public bool DisableLogging { get; set; } = false;
          public bool ConcurrentBuild { get; set; } = true;
 +        public bool IncrementalForceFullRecompile { get; set; } = false; // U#_OPT
++        internal string IncrementalSettings { get; set; } // U#_OPT
          public BuildTarget CurrentBuildTarget { get; set; } = BuildTarget.NoTarget;
      }
      
-@@ -176,6 +179,9 @@ namespace UdonSharp.Compiler
-                 if (rootBinding.programAsset == null) 
-                     continue;
+@@ -61,7 +63,6 @@ namespace UdonSharp.Compiler
+         }
+         
+         private static CompileJob CurrentJob { get; set; }
+-        private static bool _compileQueued;
+         private static UdonSharpCompileOptions _queuedOptions;
+ 
+         static UdonSharpCompilerV1()
+@@ -80,6 +81,7 @@ namespace UdonSharp.Compiler
+         private static void EditorUpdate()
+         {
+             TickCompile();
++            StartQueuedCompile();
+         }
+ 
+         private static void TickCompile()
+@@ -161,6 +163,7 @@ namespace UdonSharp.Compiler
+                     }
+                 }
+ 
++                RecordCompileFailure("UdonSharp compiler task failed. See the console for details.");
+                 CleanupCompile();
+                 return;
+             }
+@@ -171,27 +174,26 @@ namespace UdonSharp.Compiler
+                 return;
+             }
                  
-+                if (rootBinding.assembly == null) // U#_OPT: unchanged program skipped by incremental compiler
-+                    continue;
-+                
-                 rootBinding.programAsset.ApplyProgram();
-                 
-                 UdonSharpEditorCache.Instance.SetUASMStr(rootBinding.programAsset, rootBinding.assembly);
-@@ -200,7 +206,13 @@ namespace UdonSharp.Compiler
+-            foreach (ModuleBinding rootBinding in CurrentJob.Context.ModuleBindings)
+-            {
+-                if (rootBinding.programAsset == null) 
+-                    continue;
+-                
+-                rootBinding.programAsset.ApplyProgram();
+-                
+-                UdonSharpEditorCache.Instance.SetUASMStr(rootBinding.programAsset, rootBinding.assembly);
+-                
+-                rootBinding.programAsset.CompiledVersion = UdonSharpProgramVersion.CurrentVersion;
+-                EditorUtility.SetDirty(rootBinding.programAsset);
+-            }
+-            
+             try
+             {
++                foreach (ModuleBinding rootBinding in CurrentJob.Context.ModuleBindings)
++                {
++                    if (rootBinding.programAsset == null || rootBinding.incrementalSkipped)
++                        continue;
++
++                    rootBinding.programAsset.ApplyProgram();
++                    UdonSharpEditorCache.Instance.SetUASMStr(rootBinding.programAsset, rootBinding.assembly);
++                    rootBinding.programAsset.CompiledVersion = UdonSharpProgramVersion.CurrentVersion;
++                    EditorUtility.SetDirty(rootBinding.programAsset);
++                }
++
+                 UdonSharpEditorCache.Instance.RehashAllScripts();
+                 UdonSharpEditorManager.RunPostBuildSceneFixup();
+             }
+             catch (Exception e)
+             {
+-                UdonSharpUtils.LogError($"Exception while running post build fixup:\n{e}");
++                RecordCompileFailure("Could not apply Udon programs or finish scene fixup.");
++                UdonSharpUtils.LogError($"Exception while applying Udon programs or running post build fixup:\n{e}");
+                 CleanupCompile();
+                 return;
+             }
+@@ -200,25 +202,44 @@ namespace UdonSharp.Compiler
                  ? UdonSharpEditorCache.DebugInfoType.Editor
                  : UdonSharpEditorCache.DebugInfoType.Client;
              
@@ -305,7 +544,44 @@ index 6552c3d..1c4e26f 100644
              UdonSharpUtils.Log($"Compile of {scriptCount} script{(scriptCount != 1 ? "s" : "")} finished in {CurrentJob.CompileTimer.Elapsed:mm\\:ss\\.fff}");
              
              CleanupCompile();
-@@ -234,7 +246,141 @@ namespace UdonSharp.Compiler
++        }
+ 
+-            if (_compileQueued)
++        // U#_OPT: the SDK checks LastCompileDiagnostics before it accepts a client build.
++        private static void RecordCompileFailure(string message)
++        {
++            UdonSharpEditorCache.Instance.LastCompileDiagnostics = new[]
+             {
+-                Compile(_queuedOptions);
+-                _compileQueued = false;
+-                _queuedOptions = null;
+-            }
++                new UdonSharpEditorCache.CompileDiagnostic
++                {
++                    severity = DiagnosticSeverity.Error,
++                    message = message,
++                    file = ""
++                }
++            };
+         }
+ 
+         internal static void WaitForCompile()
+         {
+             if (CurrentJob == null) return;
+             
+-            if (!CurrentJob.Task.IsCompleted)
++            try
++            {
+                 CurrentJob.Task.Wait();
++            }
++            catch (AggregateException) when (CurrentJob.Task.IsFaulted)
++            {
++                // TickCompile reports the worker error and unlocks assembly reload.
++            }
+             
+             TickCompile();
+         }
+@@ -234,17 +255,31 @@ namespace UdonSharp.Compiler
  
          private static void PrintStageTime(string stageName, Stopwatch stopwatch)
          {
@@ -316,167 +592,168 @@ index 6552c3d..1c4e26f 100644
 +            Debug.Log($"[U# PROBE] {stageName}: {stopwatch.Elapsed.TotalMilliseconds:0.0}ms");
 +        }
 +
-+        /// <summary>
-+        /// U#_OPT: builds signatures for the instance fields that AssembleProgram reads from the Roslyn assembly.
-+        /// A root is only cacheable when every field in its base chain up to UdonSharpBehaviour has a constant/default
-+        /// initializer and no explicit constructor; otherwise changing method code could change the default silently.
-+        /// </summary>
-+        private static bool TryBuildFieldSignatures((INamedTypeSymbol, ModuleBinding)[] roots, CSharpCompilation compilation,
-+            out Dictionary<string, string> signatures)
++        private static void StartQueuedCompile()
 +        {
-+            signatures = new Dictionary<string, string>();
-+            bool allCacheable = true;
-+
-+            foreach ((INamedTypeSymbol, ModuleBinding) root in roots)
-+            {
-+                string typeName = TypeSymbol.GetFullTypeName(root.Item1);
-+                if (string.IsNullOrEmpty(typeName) || !TryBuildFieldSignature(root.Item1, compilation, out string signature))
-+                {
-+                    allCacheable = false;
-+                    continue;
-+                }
-+
-+                signatures[typeName] = signature;
-+            }
-+
-+            return allCacheable && signatures.Count == roots.Length;
-+        }
-+
-+        private static bool TryBuildFieldSignature(INamedTypeSymbol rootType, CSharpCompilation compilation, out string signature)
-+        {
-+            StringBuilder builder = new StringBuilder();
-+            INamedTypeSymbol type = rootType;
-+
-+            while (type != null && !IsUdonSharpBehaviourType(type))
-+            {
-+                builder.Append("T:").Append(type.ToDisplayString()).AppendLine();
-+                builder.Append("B:").Append(type.BaseType?.ToDisplayString() ?? string.Empty).AppendLine();
-+
-+                foreach (IMethodSymbol constructor in type.InstanceConstructors)
-+                {
-+                    if (!constructor.IsImplicitlyDeclared)
-+                    {
-+                        signature = null;
-+                        return false;
-+                    }
-+                }
-+
-+                foreach (IFieldSymbol field in type.GetMembers().OfType<IFieldSymbol>())
-+                {
-+                    if (field.IsStatic)
-+                        continue;
-+
-+                    if (field.IsImplicitlyDeclared)
-+                    {
-+                        signature = null;
-+                        return false;
-+                    }
-+
-+                    VariableDeclaratorSyntax declarator = field.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax() as VariableDeclaratorSyntax;
-+                    if (declarator == null)
-+                    {
-+                        signature = null;
-+                        return false;
-+                    }
-+
-+                    builder.Append("F:").Append(field.Name).Append('|')
-+                        .Append(field.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)).Append('|');
-+
-+                    foreach (AttributeData attribute in field.GetAttributes())
-+                        builder.Append(attribute.AttributeClass?.ToDisplayString() ?? string.Empty).Append(',');
-+
-+                    builder.Append('|');
-+
-+                    if (declarator.Initializer == null)
-+                    {
-+                        builder.Append("default");
-+                    }
-+                    else
-+                    {
-+                        ExpressionSyntax initializer = UnwrapSuppressNullableWarning(declarator.Initializer.Value);
-+                        if (initializer is DefaultExpressionSyntax)
-+                        {
-+                            builder.Append("default");
-+                        }
-+                        else
-+                        {
-+                            SemanticModel model = compilation.GetSemanticModel(declarator.SyntaxTree);
-+                            Optional<object> constant = model.GetConstantValue(initializer);
-+                            if (!constant.HasValue)
-+                            {
-+                                signature = null;
-+                                return false;
-+                            }
-+
-+                            builder.Append(constant.Value == null
-+                                ? "null"
-+                                : Convert.ToString(constant.Value, CultureInfo.InvariantCulture));
-+                        }
-+                    }
-+
-+                    builder.AppendLine();
-+                }
-+
-+                type = type.BaseType;
-+            }
-+
-+            if (type == null)
-+            {
-+                signature = null;
-+                return false;
-+            }
-+
-+            signature = builder.ToString();
-+            return true;
-+        }
-+
-+        private static ExpressionSyntax UnwrapSuppressNullableWarning(ExpressionSyntax expression)
-+        {
-+            while (expression is PostfixUnaryExpressionSyntax postfix &&
-+                   postfix.OperatorToken.IsKind(SyntaxKind.ExclamationToken))
-+            {
-+                expression = postfix.Operand;
-+            }
-+
-+            return expression;
-+        }
-+
-+        private static bool IsUdonSharpBehaviourType(INamedTypeSymbol type)
-+        {
-+            return type.Name == "UdonSharpBehaviour" &&
-+                   type.ContainingNamespace?.ToDisplayString() == "UdonSharp";
++            if (CurrentJob != null || _queuedOptions == null)
++                return;
++            var pending = _queuedOptions;
++            _queuedOptions = null;
++            Compile(pending);
          }
  
          [PublicAPI]
-@@ -256,6 +402,7 @@ namespace UdonSharp.Compiler
+         public static void CompileSync(UdonSharpCompileOptions options = null)
+         {
+-            WaitForCompile();
+-            if (options != null && options.CurrentBuildTarget == BuildTarget.NoTarget)
++            // Drain requests from earlier jobs, including failed jobs. A request
++            // raised during this build must not replace its output before SDK checks.
++            while (CurrentJob != null || _queuedOptions != null)
+             {
+-                options.CurrentBuildTarget = EditorUserBuildSettings.activeBuildTarget;
+-            } 
++                StartQueuedCompile();
++                WaitForCompile();
++            }
+             Compile(options);
+             WaitForCompile();
+         }
+@@ -256,32 +291,44 @@ namespace UdonSharp.Compiler
          {
              public UdonSharpProgramAsset programAsset;
              public Type scriptClass;
 +            public bool hasSerializedProgram; // U#_OPT
++            public string programIdentity; // U#_OPT
          }
  
          [PublicAPI]
-@@ -310,7 +457,10 @@ namespace UdonSharp.Compiler
+         public static void Compile(UdonSharpCompileOptions options = null)
+         {
+-            if (options == null)
++            // U#_OPT: direct SDK calls and queued public requests use the same main-thread policy.
++            var requested = options ?? new UdonSharpCompileOptions();
++            var settings = UdonSharpSettings.GetSettings();
++            options = new UdonSharpCompileOptions
+             {
+-                options = new UdonSharpCompileOptions
+-                {
+-                    CurrentBuildTarget = EditorUserBuildSettings.activeBuildTarget,
+-                };
+-            }
++                IsEditorBuild = requested.IsEditorBuild,
++                CurrentBuildTarget = requested.CurrentBuildTarget == BuildTarget.NoTarget
++                    ? EditorUserBuildSettings.activeBuildTarget : requested.CurrentBuildTarget,
++                ConcurrentBuild = requested.ConcurrentBuild,
++                DisableLogging = requested.DisableLogging,
++                IncrementalSettings = settings.buildDebugInfo + "/" + settings.includeInlineCode,
++                IncrementalForceFullRecompile = requested.IncrementalForceFullRecompile ||
++                    !requested.IsEditorBuild || !settings.enableIncrementalCompile ||
++                    UdonSharpEditorCache.Instance.LastBuildType != UdonSharpEditorCache.DebugInfoType.Editor
++            };
+ 
+             if (UdonSharpUtils.DoesUnityProjectHaveCompileErrors())
+             {
++                RecordCompileFailure("Unity C# compilation failed.");
+                 UdonSharpUtils.LogError("All Unity C# compiler errors must be resolved before running an UdonSharp compile.");
+                 return;
+             }
+             
++            // A newer request supersedes a pending async request, preserving explicit force.
++            options.IncrementalForceFullRecompile |= _queuedOptions?.IncrementalForceFullRecompile == true;
+             if (CurrentJob != null)
+             {
+-                _compileQueued = true;
+                 _queuedOptions = options;
+                 return;
+             }
+-            
++            _queuedOptions = null;
+             Localization.Loc.InitLocalization();
+ 
+             UdonSharpProgramAsset[] allPrograms = UdonSharpProgramAsset.GetAllUdonSharpPrograms();
+@@ -310,29 +357,39 @@ namespace UdonSharp.Compiler
                  if (hasError)
                      continue;
                  
 -                rootProgramLookup.Add(assetPath.Replace('\\', '/'), new ProgramAssetInfo() { programAsset = udonSharpProgram ? udonSharpProgram : null, scriptClass = udonSharpProgram != null ? udonSharpProgram.GetClass() : null });
-+                bool hasSerializedProgram = false; // U#_OPT
-+                try { hasSerializedProgram = udonSharpProgram.SerializedProgramAsset != null && !string.IsNullOrEmpty(AssetDatabase.GetAssetPath(udonSharpProgram.SerializedProgramAsset)); } catch { }
++                // U#_OPT: SerializedProgramAsset can create, refresh or delete assets in its getter.
++                string identity = null;
++                var serialized = udonSharpProgram.GetSerializedUdonProgramAsset();
++                if (serialized != null && udonSharpProgram.CompiledVersion == UdonSharpProgramVersion.CurrentVersion &&
++                    AssetDatabase.TryGetGUIDAndLocalFileIdentifier(udonSharpProgram, out string programGuid, out long _) &&
++                    serialized.name == programGuid &&
++                    AssetDatabase.TryGetGUIDAndLocalFileIdentifier(serialized, out string outputGuid, out long _))
++                    identity = programGuid + "/" + outputGuid;
 +
-+                rootProgramLookup.Add(assetPath.Replace('\\', '/'), new ProgramAssetInfo() { programAsset = udonSharpProgram ? udonSharpProgram : null, scriptClass = udonSharpProgram != null ? udonSharpProgram.GetClass() : null, hasSerializedProgram = hasSerializedProgram });
++                rootProgramLookup.Add(assetPath.Replace('\\', '/'), new ProgramAssetInfo
++                {
++                    programAsset = udonSharpProgram,
++                    scriptClass = udonSharpProgram.GetClass(),
++                    hasSerializedProgram = identity != null,
++                    programIdentity = identity
++                });
              }
  
              if (hasError)
-@@ -440,6 +590,7 @@ namespace UdonSharp.Compiler
+             {
+-                UdonSharpEditorCache.Instance.LastCompileDiagnostics = new []
+-                    {
+-                        new UdonSharpEditorCache.CompileDiagnostic()
+-                        {
+-                            file = "",
+-                            message = "Compile validation failed, check console output for details.",
+-                            severity = DiagnosticSeverity.Error,
+-                        } 
+-                    };
+-                
++                RecordCompileFailure("Compile validation failed, check console output for details.");
+                 return;
+             }
+             
+-            // var allSourcePaths = new HashSet<string>(UdonSharpProgramAsset.GetAllUdonSharpPrograms().Where(e => e.isV1Root).Select(e => AssetDatabase.GetAssetPath(e.sourceCsScript).Replace('\\', '/')));
+-            HashSet<string> allSourcePaths = new HashSet<string>(CompilationContext.GetAllFilteredSourcePaths(options.IsEditorBuild));
++            // U#_OPT: validate against the same fresh input set that the worker will parse.
++            var scriptAssemblies = CompilationContext.GetBuildAssemblies(options.IsEditorBuild, options.CurrentBuildTarget);
++            var allSourcePaths = new HashSet<string>(scriptAssemblies.SelectMany(a => a.SourceFiles));
+ 
+             if (!ValidateUdonSharpBehaviours(allPrograms, allSourcePaths))
++            {
++                RecordCompileFailure("One or more UdonSharp scripts are outside the current build.");
+                 return;
++            }
+ 
+             CompilationContext compilationContext = new CompilationContext(options);
+ 
+@@ -340,7 +397,6 @@ namespace UdonSharp.Compiler
+             
+             CompilerUdonInterface.AssemblyCacheInit();
+ 
+-            IEnumerable<CompilationContext.ScriptAssembly> scriptAssemblies = CompilationContext.GetBuildAssemblies(options.IsEditorBuild, options.CurrentBuildTarget);
+             Task compileTask = new Task(() => Compile(compilationContext, rootProgramLookup, scriptAssemblies));
+             CurrentJob = new CompileJob() { Context = compilationContext, Task = compileTask, CompileTimer = Stopwatch.StartNew(), CompileOptions = options };
+             
+@@ -440,11 +496,20 @@ namespace UdonSharp.Compiler
                      treeBinding.programClass = info.scriptClass;
                      // ReSharper disable once Unity.NoNullPropagation
                      treeBinding.programScript = treeBinding?.programAsset?.sourceCsScript;
 +                    treeBinding.hasSerializedProgram = info.hasSerializedProgram; // U#_OPT
++                    treeBinding.programIdentity = info.programIdentity; // U#_OPT
                      
                      rootTrees.Add(treeBinding);
                  }
-@@ -462,34 +613,6 @@ namespace UdonSharp.Compiler
+             }
+             
++            if (rootTrees.Count != rootProgramLookup.Count)
++            {
++                compilationContext.AddDiagnostic(DiagnosticSeverity.Error, (Location)null,
++                    "Some program assets have no source in the current build.");
++                return;
++            }
++
+             PrintStageTime("U# Setup", setupTimer);
+             
+             Stopwatch roslynCompileTimer = Stopwatch.StartNew();
+@@ -462,34 +527,6 @@ namespace UdonSharp.Compiler
  
              compilationContext.RoslynCompilation = compilation;
  
@@ -511,111 +788,74 @@ index 6552c3d..1c4e26f 100644
              foreach (ModuleBinding tree in syntaxTrees)
                  tree.semanticModel = compilation.GetSemanticModel(tree.tree);
  
-@@ -574,30 +697,103 @@ namespace UdonSharp.Compiler
+@@ -574,30 +611,68 @@ namespace UdonSharp.Compiler
  
              (INamedTypeSymbol, ModuleBinding)[] rootTypes = rootUdonSharpTypes.ToArray();
  
 -            compilationContext.BuildUdonBehaviourInheritanceLookup(rootTypes.Select(e => e.Item1));
 -            
 -            compilationContext.CurrentPhase = CompilationContext.CompilePhase.Bind;
-+            // U#_OPT: incremental compile, only programs whose inputs changed are bound/emitted
-+            (INamedTypeSymbol, ModuleBinding)[] rootTypesToCompile = UdonSharpIncrementalCache.Filter(rootTypes, compilationContext);
-+            if (rootTypesToCompile.Length < rootTypes.Length)
-+                UdonSharpUtils.Log($"[U# Optimizer] incremental: compiling {rootTypesToCompile.Length}/{rootTypes.Length} programs, {rootTypes.Length - rootTypesToCompile.Length} unchanged skipped");
-+            if (rootTypesToCompile.Length == 0)
-+                return;
- 
+-
 -            BindAllPrograms(rootTypes, compilationContext);
+-
+-            if (compilationContext.ErrorCount > 0) return;
 +            if (compilationContext.ErrorCount > 0)
 +                return;
  
--            if (compilationContext.ErrorCount > 0) return;
-+            Dictionary<string, string> fieldSignatures = null;
-+            bool allFieldsCacheable = TryBuildFieldSignatures(rootTypesToCompile, compilation, out fieldSignatures);
- 
-+            byte[] builtAssembly = null;
-             System.Reflection.Assembly assembly = null;
--            try
-+            bool reusedCachedAssembly = false;
-+            Stopwatch roslynEmitTimer = Stopwatch.StartNew();
-+
-+            if (!compilationContext.Options.IncrementalForceFullRecompile && allFieldsCacheable &&
-+                UdonSharpIncrementalCache.TryGetCachedAssembly(fieldSignatures, out byte[] cachedAssembly))
+-            System.Reflection.Assembly assembly = null;
++            // U#_OPT: only proven isolated edits can skip other programs.
++            (INamedTypeSymbol, ModuleBinding)[] rootTypesToCompile;
+             try
              {
 -                using (new UdonSharpUtils.UdonSharpAssemblyLoadStripScope())
 -                    assembly = System.Reflection.Assembly.Load(builtAssembly);
++                rootTypesToCompile = UdonSharpIncrementalCache.Filter(rootTypes, compilationContext);
+             }
+             catch (Exception e)
+             {
+-                compilationContext.AddDiagnostic(DiagnosticSeverity.Error, (Location)null, e.ToString());
++                // Never overwrite outputs while a stale success marker is still valid.
++                compilationContext.AddDiagnostic(DiagnosticSeverity.Error, (Location)null,
++                    "[U# Optimizer] Failed to prepare the incremental snapshot: " + e.Message);
++                return;
++            }
++            if (rootTypesToCompile.Length == 0 && compilationContext.IncrementalSkippedCount > 0)
++                return;
++
++            // U#_OPT: one fresh assembly for all selected roots. Never execute a persisted DLL.
++            Stopwatch roslynEmitTimer = Stopwatch.StartNew();
++            System.Reflection.Assembly assembly;
++            using (var memoryStream = new MemoryStream())
++            {
++                EmitResult emitResult = compilation.Emit(memoryStream);
++                if (!emitResult.Success)
++                {
++                    foreach (Diagnostic diag in emitResult.Diagnostics)
++                    {
++                        if (diag.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error)
++                            compilationContext.AddDiagnostic(DiagnosticSeverity.Error, diag.Location, $"error {diag.Id}: {diag.GetMessage()}");
++                    }
++                    return;
++                }
++
 +                try
 +                {
 +                    using (new UdonSharpUtils.UdonSharpAssemblyLoadStripScope())
-+                        assembly = System.Reflection.Assembly.Load(cachedAssembly);
-+                    reusedCachedAssembly = true;
++                        assembly = System.Reflection.Assembly.Load(memoryStream.ToArray());
 +                }
 +                catch (Exception e)
 +                {
-+                    Debug.LogWarning("[U# Optimizer] cached assembly load failed: " + e.Message);
++                    compilationContext.AddDiagnostic(DiagnosticSeverity.Error, (Location)null, e.ToString());
++                    return;
 +                }
              }
--            catch (Exception e)
-+
-+            if (assembly == null)
-             {
--                compilationContext.AddDiagnostic(DiagnosticSeverity.Error, (Location)null, e.ToString());
-+                using (MemoryStream memoryStream = new MemoryStream())
-+                {
-+                    EmitResult emitResult = compilation.Emit(memoryStream);
-+                    if (emitResult.Success)
-+                    {
-+                        builtAssembly = memoryStream.ToArray();
-+                        if (UdonSharpIncrementalCache.ProbeEnabled) // U#_OPT
-+                            Debug.Log($"[U# PROBE] roslyn assembly bytes={builtAssembly.Length}");
-+                    }
-+                    else
-+                    {
-+                        foreach (Diagnostic diag in emitResult.Diagnostics)
-+                        {
-+                            if (diag.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error)
-+                            {
-+                                compilationContext.AddDiagnostic(DiagnosticSeverity.Error, diag.Location, $"{diag.Severity.ToString().ToLower()} {diag.Id}: {diag.GetMessage()}");
-+                            }
-+                        }
-+                    }
-+                }
-+
-+                if (compilationContext.ErrorCount == 0)
-+                {
-+                    try
-+                    {
-+                        using (new UdonSharpUtils.UdonSharpAssemblyLoadStripScope())
-+                            assembly = System.Reflection.Assembly.Load(builtAssembly);
-+                    }
-+                    catch (Exception e)
-+                    {
-+                        compilationContext.AddDiagnostic(DiagnosticSeverity.Error, (Location)null, e.ToString());
-+                    }
-+                }
-+
-+                if (compilationContext.ErrorCount == 0)
-+                    UdonSharpIncrementalCache.SaveCachedAssembly(builtAssembly, fieldSignatures);
-             }
-+
-+            if (reusedCachedAssembly)
-+            {
-+                if (UdonSharpIncrementalCache.ProbeEnabled) // U#_OPT
-+                    Debug.Log("[U# PROBE] Roslyn Emit: skipped (cached assembly)");
-+            }
-+            else
-+            {
-+                PrintStageTime("Roslyn Emit", roslynEmitTimer);
-+            }
-+
-+            if (compilationContext.ErrorCount > 0)
-+                return;
++            PrintStageTime("Roslyn Emit", roslynEmitTimer);
 +
 +            compilationContext.BuildUdonBehaviourInheritanceLookup(rootTypes.Select(e => e.Item1));
              
 +            compilationContext.CurrentPhase = CompilationContext.CompilePhase.Bind;
 +
-+            BindAllPrograms(rootTypesToCompile, compilationContext);
++            BindAllPrograms(compilationContext.IncrementalBindAll ? rootTypes : rootTypesToCompile, compilationContext);
 +
              if (compilationContext.ErrorCount > 0) return;
 -            
@@ -623,11 +863,14 @@ index 6552c3d..1c4e26f 100644
              compilationContext.CurrentPhase = CompilationContext.CompilePhase.Emit;
              
 -            EmitAllPrograms(rootTypes, compilationContext, assembly);
++            rootTypesToCompile = UdonSharpIncrementalCache.AfterBind(rootTypes, rootTypesToCompile, compilationContext);
++            if (!compilationContext.Options.DisableLogging && rootTypesToCompile.Length < rootTypes.Length)
++                UdonSharpUtils.Log($"[U# Optimizer] incremental: compiling {rootTypesToCompile.Length}/{rootTypes.Length} programs, {rootTypes.Length - rootTypesToCompile.Length} unchanged skipped");
 +            EmitAllPrograms(rootTypesToCompile, compilationContext, assembly);
          }
  
          private static void BindAllPrograms((INamedTypeSymbol, ModuleBinding)[] bindings, CompilationContext compilationContext)
-@@ -737,6 +933,8 @@ namespace UdonSharp.Compiler
+@@ -737,6 +812,8 @@ namespace UdonSharp.Compiler
                  EmitContext moduleEmitContext = new EmitContext(assemblyModule, rootTypeSymbol);
  
                  string typeName = TypeSymbol.GetFullTypeName(rootTypeSymbol);
@@ -636,7 +879,7 @@ index 6552c3d..1c4e26f 100644
  
                  long typeID = UdonSharpInternalUtility.GetTypeID(typeName);
                  
-@@ -768,6 +966,7 @@ namespace UdonSharp.Compiler
+@@ -768,6 +845,7 @@ namespace UdonSharp.Compiler
                  try
                  {
                      moduleEmitContext.Emit();
@@ -644,7 +887,7 @@ index 6552c3d..1c4e26f 100644
                  }
                  catch (CompilerException e)
                  {
-@@ -830,6 +1029,9 @@ namespace UdonSharp.Compiler
+@@ -830,6 +908,9 @@ namespace UdonSharp.Compiler
                  {
                      compilationContext.AddDiagnostic(DiagnosticSeverity.Error, moduleEmitContext.CurrentNode, e.ToString());
                  }
@@ -654,25 +897,27 @@ index 6552c3d..1c4e26f 100644
              }
          #if !SINGLE_THREAD_BUILD
              );
-@@ -917,10 +1119,16 @@ namespace UdonSharp.Compiler
+@@ -917,10 +998,16 @@ namespace UdonSharp.Compiler
          {
              INamedTypeSymbol rootTypeSymbol = binding.Item1;
              ModuleBinding rootBinding = binding.Item2;
 +            Stopwatch probeSw = Stopwatch.StartNew(); // U#_PROBE
              List<Value> assemblyValues = rootBinding.assemblyModule.RootTable.GetAllUniqueChildValues();
-+            long probeA = probeSw.ElapsedMilliseconds; // U#_PROBE
-             string generatedUasm = rootBinding.assemblyModule.BuildUasmStr();
-+            long probeB = probeSw.ElapsedMilliseconds; // U#_PROBE
-+            uint probeHeapSize = rootBinding.assemblyModule.GetHeapSize(); // U#_PROBE
-+            long probeC = probeSw.ElapsedMilliseconds; // U#_PROBE
- 
+-            string generatedUasm = rootBinding.assemblyModule.BuildUasmStr();
+-
 -            rootBinding.programAsset.AssembleCsProgram(generatedUasm, rootBinding.assemblyModule.GetHeapSize());
++            long probeA = probeSw.ElapsedMilliseconds; // U#_PROBE
++            string generatedUasm = rootBinding.assemblyModule.BuildUasmFromValues(assemblyValues);
++            long probeB = probeSw.ElapsedMilliseconds; // U#_PROBE
++            uint probeHeapSize = rootBinding.assemblyModule.GetHeapSizeForCount(assemblyValues.Count); // U#_PROBE
++            long probeC = probeSw.ElapsedMilliseconds; // U#_PROBE
++
 +            rootBinding.programAsset.AssembleCsProgram(generatedUasm, probeHeapSize);
 +            long probeD = probeSw.ElapsedMilliseconds; // U#_PROBE
              rootBinding.programAsset.SetUdonAssembly("");
              rootBinding.programAsset.SetNetworkCallingMetadata(CollectNetworkMetadataFromAttributes(compilationContext, moduleEmitContext));
  
-@@ -998,6 +1206,9 @@ namespace UdonSharp.Compiler
+@@ -998,6 +1085,9 @@ namespace UdonSharp.Compiler
  
                  rootBinding.assembly = generatedUasm;
              }
@@ -684,595 +929,651 @@ index 6552c3d..1c4e26f 100644
          private static NetworkCallingEntrypointMetadata[] CollectNetworkMetadataFromAttributes(CompilationContext context, EmitContext moduleEmitContext)
 diff --git a/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/UdonSharpIncrementalCache.cs b/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/UdonSharpIncrementalCache.cs
 new file mode 100644
-index 0000000..e885838
+index 0000000..c851e4a
 --- /dev/null
 +++ b/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Compiler/UdonSharpIncrementalCache.cs
-@@ -0,0 +1,583 @@
+@@ -0,0 +1,639 @@
 +using System;
 +using System.Collections.Generic;
 +using System.IO;
++using System.Linq;
 +using System.Security.Cryptography;
 +using System.Text;
 +using Microsoft.CodeAnalysis;
++using Microsoft.CodeAnalysis.CSharp;
 +using Microsoft.CodeAnalysis.CSharp.Syntax;
 +using UnityEngine;
 +
 +namespace UdonSharp.Compiler
 +{
-+    /// <summary>
-+    /// U#_OPT: Dependency aware per-program incremental compile cache.
-+    ///
-+    /// Every program records which user types appear in its emitted Udon assembly ("# Calling" comments
-+    /// and extern symbol names). A program is only re-bound/re-emitted when the file declaring the
-+    /// program changed, a file declaring one of those referenced types changed, a base type changed,
-+    /// a new file appeared or a file was deleted (the last two fall back to a conservative full rebuild).
-+    /// </summary>
++    // U#_OPT: one snapshot describes the last successful editor output. Client builds
++    // invalidate it because editor and player builds write the same program assets.
 +    internal static class UdonSharpIncrementalCache
 +    {
-+        /// <summary>U#_OPT: set to true to log per phase/program timings while profiling a compile.</summary>
 +        internal static readonly bool ProbeEnabled = false;
-+
-+        private const int CacheVersion = 5;
-+        private const string CachePath = "Library/UdonSharpCache/UdonSharpIncrementalCache.json";
-+        private const string LegacyCachePath = "Library/UdonSharpCache/DSHIncremental.json";
-+        private const string AssemblyCachePath = "Library/UdonSharpCache/UdonSharpIncrementalAssembly.dll";
-+        private const string AssemblyMetaPath = "Library/UdonSharpCache/UdonSharpIncrementalAssembly.json";
-+        private const int AssemblyCacheVersion = 1;
++        private const int CacheVersion = 9;
++        private const string DirectoryPath = "Library/UdonSharpCache/";
++        private const string CachePath = DirectoryPath + "UdonSharpIncrementalCache.json";
++        private const string TempPath = CachePath + ".tmp";
++        private static readonly object Gate = new object();
++        private static int _epoch;
 +
 +        [Serializable]
-+        private class FileEntry
++        private class Entry
 +        {
 +            public string path;
 +            public string hash;
++            public string shape;
++            public string outline = "";
++            public string bodies = "";
++            public string referenceExports = "";
 +        }
 +
 +        [Serializable]
-+        private class ProgramEntry
-+        {
-+            public string path;
-+            public string deps;
-+        }
-+
-+        [Serializable]
-+        private class Store
++        private class Snapshot
 +        {
 +            public int version;
-+            public List<FileEntry> files = new List<FileEntry>();
-+            public List<ProgramEntry> programs = new List<ProgramEntry>();
++            public string environment;
++            public List<Entry> files = new List<Entry>();
++            public string checksum;
 +        }
 +
-+        [Serializable]
-+        private class FieldCacheEntry
++        public static string GetKey(ModuleBinding module) => module.filePath.Replace('\\', '/');
++
++        private static string Hash(string text)
 +        {
-+            public string path;
-+            public string signature;
++            using (SHA256 hash = SHA256.Create())
++                return Convert.ToBase64String(hash.ComputeHash(Encoding.UTF8.GetBytes(text)));
 +        }
 +
-+        [Serializable]
-+        private class AssemblyCacheMeta
++        // Length framing keeps empty values, separators and arbitrary source text distinct.
++        private static void Append(StringBuilder builder, string value)
 +        {
-+            public int version;
-+            public List<FieldCacheEntry> fields = new List<FieldCacheEntry>();
++            builder.Append(value.Length).Append(':').Append(value);
 +        }
 +
-+        private static Dictionary<string, string> _storedFiles;
-+        private static Dictionary<string, string> _storedPrograms;
-+        private static bool _loaded;
-+
-+        private static void Load()
++        private static string Checksum(Snapshot snapshot)
 +        {
-+            if (_loaded)
-+                return;
++            var builder = new StringBuilder(snapshot.environment);
++            foreach (Entry file in snapshot.files)
++            {
++                Append(builder, file.path);
++                Append(builder, file.hash);
++                Append(builder, file.shape);
++                Append(builder, file.outline);
++                Append(builder, file.bodies);
++                Append(builder, file.referenceExports);
++            }
++            return Hash(builder.ToString());
++        }
 +
-+            _loaded = true;
-+            _storedFiles = new Dictionary<string, string>();
-+            _storedPrograms = new Dictionary<string, string>();
-+
++        private static Snapshot Load()
++        {
++            if (!File.Exists(CachePath))
++                return null;
 +            try
 +            {
-+                if (!File.Exists(CachePath) && File.Exists(LegacyCachePath))
-+                {
-+                    File.Move(LegacyCachePath, CachePath);
-+                    Debug.Log("[U# Optimizer] migrated incremental cache: " + LegacyCachePath + " -> " + CachePath);
-+                }
-+
-+                if (!File.Exists(CachePath))
-+                    return;
-+
-+                Store store = JsonUtility.FromJson<Store>(File.ReadAllText(CachePath));
-+                if (store == null || store.version != CacheVersion)
-+                    return;
-+
-+                if (store.files != null)
-+                {
-+                    foreach (FileEntry entry in store.files)
-+                    {
-+                        if (entry != null && !string.IsNullOrEmpty(entry.path) && entry.hash != null)
-+                            _storedFiles[entry.path] = entry.hash;
-+                    }
-+                }
-+
-+                if (store.programs != null)
-+                {
-+                    foreach (ProgramEntry entry in store.programs)
-+                    {
-+                        if (entry != null && !string.IsNullOrEmpty(entry.path))
-+                            _storedPrograms[entry.path] = entry.deps ?? string.Empty;
-+                    }
-+                }
++                Snapshot snapshot = JsonUtility.FromJson<Snapshot>(File.ReadAllText(CachePath));
++                if (snapshot != null && snapshot.version == CacheVersion && snapshot.files != null &&
++                    !string.IsNullOrEmpty(snapshot.environment) && snapshot.checksum == Checksum(snapshot))
++                    return snapshot;
 +            }
-+            catch (Exception e)
++            catch (Exception ex)
 +            {
-+                Debug.LogWarning("[U# Optimizer] incremental cache load failed: " + e.Message);
++                Debug.LogWarning("[U# Optimizer] Ignoring unreadable snapshot: " + ex.Message);
 +            }
++            return null;
 +        }
 +
-+        private static string Normalize(string path)
++        private static string EnvironmentKey(CompilationContext context, ModuleBinding[] modules,
++            Dictionary<string, INamedTypeSymbol> roots)
 +        {
-+            return string.IsNullOrEmpty(path) ? string.Empty : path.Replace('\\', '/');
-+        }
-+
-+        public static string GetKey(ModuleBinding module)
-+        {
-+            return Normalize(module.filePath);
-+        }
-+
-+        private static string HashText(string text)
-+        {
-+            using (SHA256 sha = SHA256.Create())
++            var options = context.Options;
++            var text = new StringBuilder();
++            Append(text, typeof(UdonSharpIncrementalCache).Module.ModuleVersionId.ToString());
++            Append(text, typeof(CSharpCompilation).Module.ModuleVersionId.ToString());
++            Append(text, options.CurrentBuildTarget.ToString());
++            Append(text, options.ConcurrentBuild.ToString());
++            Append(text, options.IncrementalSettings);
++            foreach (MetadataReference reference in context.RoslynCompilation.References)
 +            {
-+                byte[] hash = sha.ComputeHash(Encoding.UTF8.GetBytes(text ?? string.Empty));
-+                StringBuilder sb = new StringBuilder(hash.Length * 2);
-+                foreach (byte b in hash)
-+                    sb.Append(b.ToString("x2"));
-+
-+                return sb.ToString();
-+            }
-+        }
-+
-+        private static string Sanitize(string name)
-+        {
-+            if (string.IsNullOrEmpty(name))
-+                return string.Empty;
-+
-+            StringBuilder sb = new StringBuilder(name.Length);
-+            foreach (char c in name)
-+            {
-+                if (c == '.' || c == '+' || c == '<' || c == '>' || c == ',' || c == ' ' || c == '[' || c == ']')
-+                    continue;
-+
-+                sb.Append(c);
++                var portable = reference as PortableExecutableReference;
++                if (portable == null || !(portable.GetMetadata() is AssemblyMetadata metadata))
++                    return null;
++                Append(text, portable.FilePath ?? "");
++                foreach (ModuleMetadata module in metadata.GetModules())
++                    Append(text, module.GetModuleVersionId().ToString());
 +            }
 +
-+            return sb.ToString();
-+        }
-+
-+        private static void AddName(HashSet<string> names, string name)
-+        {
-+            if (string.IsNullOrEmpty(name))
-+                return;
-+
-+            names.Add(Sanitize(name));
-+
-+            int lastDot = name.LastIndexOf('.');
-+            if (lastDot >= 0 && lastDot < name.Length - 1)
-+                names.Add(Sanitize(name.Substring(lastDot + 1)));
-+        }
-+
-+        private static string BuildFullName(SyntaxNode node)
-+        {
-+            List<string> parts = new List<string>();
-+
-+            for (SyntaxNode current = node; current != null; current = current.Parent)
-+            {
-+                BaseTypeDeclarationSyntax typeDeclaration = current as BaseTypeDeclarationSyntax;
-+                if (typeDeclaration != null)
-+                {
-+                    parts.Add(typeDeclaration.Identifier.ValueText);
-+                    continue;
-+                }
-+
-+                NamespaceDeclarationSyntax namespaceDeclaration = current as NamespaceDeclarationSyntax;
-+                if (namespaceDeclaration != null)
-+                    parts.Add(namespaceDeclaration.Name.ToString());
-+            }
-+
-+            if (parts.Count == 0)
-+                return string.Empty;
-+
-+            parts.Reverse();
-+            return string.Join(".", parts);
-+        }
-+
-+        private static void CollectDeclaredTypeNames(SyntaxTree tree, HashSet<string> names)
-+        {
-+            if (tree == null)
-+                return;
-+
-+            foreach (SyntaxNode node in tree.GetRoot().DescendantNodes())
-+            {
-+                BaseTypeDeclarationSyntax declaration = node as BaseTypeDeclarationSyntax;
-+                if (declaration == null)
-+                    continue;
-+
-+                string fullName = BuildFullName(declaration);
-+                if (fullName.Length == 0)
-+                    fullName = declaration.Identifier.ValueText;
-+
-+                AddName(names, fullName);
-+            }
-+        }
-+
-+        /// <summary>
-+        /// U#_OPT: true when one of the root type's base classes is declared by a changed file.
-+        /// Base methods are inlined into the subclass program and do not necessarily leave a
-+        /// "# Calling" comment, so the inheritance chain must be checked separately.
-+        /// </summary>
-+        private static bool HasChangedBaseType(INamedTypeSymbol type, HashSet<string> changedNames)
-+        {
-+            for (INamedTypeSymbol baseType = type == null ? null : type.BaseType;
-+                 baseType != null;
-+                 baseType = baseType.BaseType)
-+            {
-+                string fullName = BuildFullTypeName(baseType);
-+                if (fullName.Length > 0 && changedNames.Contains(Sanitize(fullName)))
-+                    return true;
-+            }
-+
-+            return false;
-+        }
-+
-+        private static string BuildFullTypeName(INamedTypeSymbol type)
-+        {
-+            List<string> parts = new List<string>();
-+            for (INamedTypeSymbol current = type; current != null; current = current.ContainingType)
-+                parts.Add(current.Name);
-+
-+            if (type.ContainingNamespace != null && !type.ContainingNamespace.IsGlobalNamespace)
-+                parts.Add(type.ContainingNamespace.ToDisplayString());
-+
-+            parts.Reverse();
-+            return string.Join(".", parts.ToArray());
-+        }
-+
-+        /// <summary>
-+        /// Extracts the user types referenced by an emitted uasm file: extern symbols ("Type.___Member")
-+        /// and caller comments ("# Calling Type.Member("). User methods are inlined, but every call site
-+        /// keeps the original declaring type in its comment.
-+        /// </summary>
-+        private static string HarvestDeps(string uasm)
-+        {
-+            HashSet<string> names = new HashSet<string>();
-+
-+            int symbolIdx = uasm.IndexOf(".___", StringComparison.Ordinal);
-+            while (symbolIdx >= 0)
-+            {
-+                int start = symbolIdx - 1;
-+                while (start >= 0)
-+                {
-+                    char c = uasm[start];
-+                    if (!char.IsLetterOrDigit(c) && c != '_' && c != '.')
-+                        break;
-+
-+                    start--;
-+                }
-+
-+                if (symbolIdx - start > 1)
-+                    AddName(names, uasm.Substring(start + 1, symbolIdx - start - 1));
-+
-+                symbolIdx = uasm.IndexOf(".___", symbolIdx + 4, StringComparison.Ordinal);
-+            }
-+
-+            const string callPrefix = "# Calling ";
-+            int callIdx = uasm.IndexOf(callPrefix, StringComparison.Ordinal);
-+            while (callIdx >= 0)
-+            {
-+                int lineEnd = uasm.IndexOf('\n', callIdx);
-+                if (lineEnd < 0)
-+                    lineEnd = uasm.Length;
-+
-+                int paren = uasm.IndexOf('(', callIdx);
-+                if (paren > callIdx && paren < lineEnd)
-+                {
-+                    int nameStart = callIdx + callPrefix.Length;
-+                    int signatureEnd = paren;
-+                    int genericStart = uasm.IndexOf('<', nameStart, paren - nameStart);
-+                    if (genericStart >= 0)
-+                        signatureEnd = genericStart;
-+
-+                    if (signatureEnd > nameStart)
-+                    {
-+                        int lastDot = uasm.LastIndexOf('.', signatureEnd - 1, signatureEnd - nameStart);
-+                        if (lastDot > nameStart)
-+                            AddName(names, uasm.Substring(nameStart, lastDot - nameStart));
-+                    }
-+                }
-+
-+                callIdx = uasm.IndexOf(callPrefix, lineEnd, StringComparison.Ordinal);
-+            }
-+
-+            List<string> sorted = new List<string>(names);
-+            sorted.Sort(StringComparer.Ordinal);
-+            return string.Join("|", sorted.ToArray());
-+        }
-+
-+        public static (INamedTypeSymbol, ModuleBinding)[] Filter((INamedTypeSymbol, ModuleBinding)[] bindings, CompilationContext context)
-+        {
-+            Load();
-+
-+            bool force = context.Options.IncrementalForceFullRecompile;
-+            ModuleBinding[] modules = context.ModuleBindings ?? new ModuleBinding[0];
-+
-+            HashSet<string> currentFiles = new HashSet<string>();
-+            List<ModuleBinding> changedModules = new List<ModuleBinding>();
-+
++            // The active defines can differ per assembly, even for identical raw text.
++            var parseKeys = new Dictionary<CSharpParseOptions, string>();
 +            foreach (ModuleBinding module in modules)
 +            {
-+                if (module == null)
++                string path = GetKey(module);
++                Append(text, path);
++                if (!(module.tree.Options is CSharpParseOptions parse))
++                    return null;
++                if (!parseKeys.TryGetValue(parse, out string key))
++                {
++                    key = Hash(parse.LanguageVersion + ":" + string.Join(";", parse.PreprocessorSymbolNames.OrderBy(s => s, StringComparer.Ordinal)));
++                    parseKeys[parse] = key;
++                }
++                Append(text, key);
++                if (roots.TryGetValue(path, out INamedTypeSymbol type))
++                {
++                    Append(text, type.ToDisplayString());
++                    Append(text, module.programIdentity ?? "");
++                }
++                else
++                    Append(text, "");
++            }
++            return Hash(text.ToString());
++        }
++
++        // Skip full binding only for self-contained bodies. A new or removed
++        // call into user code can change exports on a *different* program.
++        // Keep risky bodies in both versions of the shape so undo is safe too.
++        private static bool IsSelfContained(SyntaxNode body, SemanticModel model, INamedTypeSymbol type)
++        {
++            foreach (var name in body.DescendantNodesAndSelf().OfType<SimpleNameSyntax>())
++            {
++                var symbol = model.GetSymbolInfo(name).Symbol;
++                if (symbol == null)
++                    return false;
++                ITypeSymbol valueType;
++                if (symbol is ILocalSymbol local)
++                    valueType = local.Type;
++                else if (symbol is IParameterSymbol parameter)
++                    valueType = parameter.Type;
++                else if (symbol is IFieldSymbol field && SymbolEqualityComparer.Default.Equals(field.ContainingType, type))
++                    valueType = field.Type;
++                else
++                {
++                    if (symbol.Locations.Any(l => l.IsInSource))
++                        return false;
++                    continue;
++                }
++                while (valueType is IArrayTypeSymbol array)
++                    valueType = array.ElementType;
++                if (valueType.TypeKind == TypeKind.Dynamic || valueType.Locations.Any(l => l.IsInSource))
++                    return false;
++            }
++            return true;
++        }
++
++        // A changed file can be built alone only if the declarations and all text
++        // outside ordinary instance method bodies match the previous successful build.
++        // Fields, initializers, partials, helpers and changes to public shape fall back.
++        private static string LeafShape(INamedTypeSymbol type, ModuleBinding module)
++        {
++            // Binding a sibling can mark a non-public base method for export on
++            // every derived program. Never build a custom-base leaf in isolation.
++            INamedTypeSymbol sdkBase = module.semanticModel.Compilation.GetTypeByMetadataName("UdonSharp.UdonSharpBehaviour");
++            if (sdkBase == null || !SymbolEqualityComparer.Default.Equals(type.BaseType, sdkBase) ||
++                !type.IsSealed || type.DeclaringSyntaxReferences.Length != 1 ||
++                !(type.DeclaringSyntaxReferences[0].GetSyntax() is ClassDeclarationSyntax declaration) ||
++                declaration.SyntaxTree != module.tree || declaration.Modifiers.Any(SyntaxKind.PartialKeyword) ||
++                module.tree.GetRoot().DescendantNodes().OfType<BaseTypeDeclarationSyntax>().Skip(1).Any())
++                return "";
++
++            var shape = new StringBuilder();
++            int offset = 0;
++            foreach (MethodDeclarationSyntax method in declaration.Members.OfType<MethodDeclarationSyntax>())
++            {
++                if (method.Modifiers.Any(SyntaxKind.StaticKeyword) || method.Modifiers.Any(SyntaxKind.OverrideKeyword) ||
++                    method.Modifiers.Any(SyntaxKind.VirtualKeyword) || method.Modifiers.Any(SyntaxKind.PartialKeyword))
++                    continue;
++                SyntaxNode body = (SyntaxNode)method.Body ?? method.ExpressionBody;
++                if (body == null || body.ContainsDirectives || body.ContainsDiagnostics ||
++                    !IsSelfContained(body, module.semanticModel, type))
++                    continue;
++                Append(shape, module.sourceText.Substring(offset, body.Span.Start - offset));
++                offset = body.Span.End;
++            }
++            if (offset == 0)
++                return "";
++            Append(shape, module.sourceText.Substring(offset));
++            return Hash(shape.ToString());
++        }
++
++        // Reject possible outside consumers, including aliases, static calls and
++        // initializer references. False positives cost a full compile, never a stale one.
++        private static bool IsIsolated(INamedTypeSymbol type, ModuleBinding own, ModuleBinding[] modules)
++        {
++            foreach (ModuleBinding other in modules)
++            {
++                if (other == own)
++                    continue;
++                if (!other.sourceText.Contains(type.Name) && !other.sourceText.Contains(@"\u") &&
++                    !other.sourceText.Contains(@"\U"))
++                    continue;
++                if (other.tree.GetRoot().DescendantTokens().Any(token =>
++                    token.IsKind(SyntaxKind.IdentifierToken) && token.ValueText == type.Name))
++                    return false;
++            }
++            return true;
++        }
++
++        // A behaviour body is emitted on its owner and derived programs. A
++        // static helper is copied into callers. Partial type declarations share
++        // one Roslyn symbol, but split method declarations are not supported.
++        private static IEnumerable<SyntaxNode> Regions(ModuleBinding module, INamedTypeSymbol root)
++        {
++            var model = module.semanticModel;
++            var sdk = model.Compilation.GetTypeByMetadataName("UdonSharp.UdonSharpBehaviour");
++            foreach (var type in module.tree.GetRoot().DescendantNodes(n =>
++                         n is CompilationUnitSyntax || n is NamespaceDeclarationSyntax).OfType<ClassDeclarationSyntax>())
++            {
++                if (type.TypeParameterList != null)
++                    continue;
++                bool helper = root == null && type.Modifiers.Any(SyntaxKind.StaticKeyword) &&
++                              !type.Modifiers.Any(SyntaxKind.PartialKeyword);
++                var owner = model.GetDeclaredSymbol(type);
++                bool behaviour = false;
++                for (var parent = owner?.BaseType; parent != null && parent.TypeKind != TypeKind.Error; parent = parent.BaseType)
++                {
++                    if (SymbolEqualityComparer.Default.Equals(parent, sdk))
++                    {
++                        behaviour = true;
++                        break;
++                    }
++                }
++                if (!helper && !behaviour)
++                    continue;
++                bool family = behaviour && (!owner.IsSealed || !SymbolEqualityComparer.Default.Equals(owner.BaseType, sdk));
++                if (!helper && !family && (!SymbolEqualityComparer.Default.Equals(owner, root) ||
++                    owner.DeclaringSyntaxReferences.Length != 1 || type.Modifiers.Any(SyntaxKind.PartialKeyword)))
 +                    continue;
 +
-+                string path = GetKey(module);
-+                string hash = HashText(module.sourceText);
-+                currentFiles.Add(path);
-+                context.SourceFingerprints[path] = hash;
-+
-+                if (!_storedFiles.TryGetValue(path, out string storedHash) || storedHash != hash)
-+                    changedModules.Add(module);
-+            }
-+
-+            int deletedFiles = 0;
-+            foreach (string storedPath in _storedFiles.Keys)
-+            {
-+                if (!currentFiles.Contains(storedPath))
-+                    deletedFiles++;
-+            }
-+
-+            HashSet<string> changedNames = new HashSet<string>();
-+            foreach (ModuleBinding module in changedModules)
-+                CollectDeclaredTypeNames(module.tree, changedNames);
-+
-+            bool forceAll = force || deletedFiles > 0;
-+
-+            List<(INamedTypeSymbol, ModuleBinding)> toCompile = new List<(INamedTypeSymbol, ModuleBinding)>(bindings.Length);
-+            HashSet<string> currentPrograms = new HashSet<string>(bindings.Length);
-+
-+            foreach ((INamedTypeSymbol, ModuleBinding) binding in bindings)
-+            {
-+                string key = GetKey(binding.Item2);
-+                currentPrograms.Add(key);
-+
-+                bool dirty = forceAll || !binding.Item2.hasSerializedProgram;
-+
-+                if (!dirty)
++                foreach (var member in type.Members)
 +                {
-+                    foreach (ModuleBinding module in changedModules)
++                    if (member is MethodDeclarationSyntax method && method.TypeParameterList == null &&
++                        !method.Modifiers.Any(SyntaxKind.PartialKeyword) && !method.Modifiers.Any(SyntaxKind.AsyncKeyword) &&
++                        !method.ParameterList.Parameters.Any(p => p.Modifiers.Any(SyntaxKind.ThisKeyword)))
 +                    {
-+                        if (GetKey(module) == key)
++                        bool isStatic = method.Modifiers.Any(SyntaxKind.StaticKeyword);
++                        if (!family && (helper ? !isStatic :
++                            isStatic || !method.Modifiers.Any(SyntaxKind.PrivateKeyword) ||
++                            method.Modifiers.Any(SyntaxKind.ProtectedKeyword) ||
++                            !(method.ReturnType is PredefinedTypeSyntax ret && ret.Keyword.IsKind(SyntaxKind.VoidKeyword))))
++                            continue;
++                        SyntaxNode body = (SyntaxNode)method.Body ?? method.ExpressionBody;
++                        if (body != null && !body.ContainsDirectives && !body.ContainsDiagnostics)
++                            yield return body;
++                    }
++                    else if (member is FieldDeclarationSyntax field &&
++                        (helper ? field.Modifiers.Any(SyntaxKind.ConstKeyword) :
++                         !field.Modifiers.Any(SyntaxKind.ConstKeyword) && !field.Modifiers.Any(SyntaxKind.StaticKeyword)))
++                    {
++                        foreach (var variable in field.Declaration.Variables)
++                            if (variable.Initializer?.Value is LiteralExpressionSyntax literal &&
++                                literal.Token.Value is int && !literal.ContainsDirectives)
++                                yield return literal;
++                    }
++                }
++            }
++        }
++
++        // A line shift can change a copied helper's debug locations or caller
++        // line numbers. Allow it only in the instance-only tail of a single type.
++        private static int InstanceTail(SyntaxNode body)
++        {
++            if (!(body.Parent?.Parent is ClassDeclarationSyntax type))
++                return int.MaxValue;
++            for (SyntaxNode node = type; node.Parent != null; node = node.Parent)
++            {
++                if (node.Parent is NamespaceDeclarationSyntax ns && ns.Members.Count == 1)
++                    continue;
++                if (node.Parent is CompilationUnitSyntax unit && unit.Members.Count == 1)
++                    continue;
++                return int.MaxValue;
++            }
++            for (int i = type.Members.Count - 1; i >= 0; i--)
++            {
++                var member = type.Members[i];
++                if (!(member is MethodDeclarationSyntax || member is FieldDeclarationSyntax) ||
++                    member.Modifiers.Any(SyntaxKind.StaticKeyword) || member.Modifiers.Any(SyntaxKind.ConstKeyword))
++                    return member.Span.End;
++            }
++            return type.Span.Start;
++        }
++
++        private static void DescribeRegions(Entry entry, ModuleBinding module, INamedTypeSymbol root)
++        {
++            var shape = new StringBuilder();
++            var bodies = new StringBuilder();
++            int offset = 0;
++            int? tail = null;
++            foreach (SyntaxNode n in Regions(module, root))
++            {
++                Append(shape, module.sourceText.Substring(offset, n.Span.Start - offset));
++                Append(shape, n.Kind().ToString());
++                if (!(n is LiteralExpressionSyntax) && n.Span.Start < (tail ??= InstanceTail(n)))
++                {
++                    var lines = n.GetLocation().GetLineSpan();
++                    Append(shape, (lines.EndLinePosition.Line - lines.StartLinePosition.Line).ToString());
++                }
++                bodies.Append(Hash(module.sourceText.Substring(n.Span.Start, n.Span.Length)));
++                offset = n.Span.End;
++            }
++            if (offset == 0)
++                return;
++            Append(shape, module.sourceText.Substring(offset));
++            entry.outline = Hash(shape.ToString());
++            entry.bodies = bodies.ToString();
++        }
++
++        // Non-static behaviour calls cross an event boundary. Static helpers and
++        // constants are copied into their consumers, including default initializers.
++        private static bool TrySelect(ModuleBinding changed, Entry before, Entry after,
++            ModuleBinding[] modules, Dictionary<string, INamedTypeSymbol> roots, HashSet<string> selected)
++        {
++            if (string.IsNullOrEmpty(after.outline) || before.outline != after.outline ||
++                before.bodies.Length != after.bodies.Length)
++                return false;
++
++            roots.TryGetValue(after.path, out var root);
++            var work = new Queue<ISymbol>();
++            var visited = new HashSet<ISymbol>(SymbolEqualityComparer.Default);
++            bool Include(INamedTypeSymbol owner)
++            {
++                bool found = false;
++                foreach (var pair in roots)
++                {
++                    for (var type = pair.Value; type != null; type = type.BaseType)
++                        if (SymbolEqualityComparer.Default.Equals(type, owner))
 +                        {
-+                            dirty = true;
++                            selected.Add(pair.Key);
++                            found = true;
 +                            break;
 +                        }
-+                    }
 +                }
-+
-+                if (!dirty)
-+                {
-+                    if (!_storedPrograms.TryGetValue(key, out string deps))
-+                    {
-+                        dirty = true;
-+                    }
-+                    else if (deps.Length > 0 && changedNames.Count > 0)
-+                    {
-+                        foreach (string dep in deps.Split('|'))
-+                        {
-+                            if (dep.Length > 0 && changedNames.Contains(dep))
-+                            {
-+                                dirty = true;
-+                                break;
-+                            }
-+                        }
-+                    }
-+                }
-+
-+                if (!dirty && changedNames.Count > 0 && HasChangedBaseType(binding.Item1, changedNames))
-+                    dirty = true;
-+
-+                if (dirty)
-+                    toCompile.Add(binding);
-+                else
-+                {
-+                    binding.Item2.incrementalSkipped = true;
-+                    context.IncrementalSkippedCount++;
-+                }
++                return found;
 +            }
 +
-+            context.IncrementalPrograms = currentPrograms;
-+
-+            return toCompile.ToArray();
-+        }
-+
-+        public static void Commit(CompilationContext context)
-+        {
-+            Load();
-+
-+            Dictionary<string, string> programs = new Dictionary<string, string>(_storedPrograms);
-+
-+            foreach (ModuleBinding module in context.ModuleBindings)
++            bool Follow(ISymbol symbol)
 +            {
-+                if (module == null || module.programAsset == null || string.IsNullOrEmpty(module.assembly))
-+                    continue;
-+
-+                programs[GetKey(module)] = HarvestDeps(module.assembly);
-+            }
-+
-+            if (context.IncrementalPrograms != null)
-+            {
-+                List<string> stale = new List<string>();
-+
-+                foreach (string path in programs.Keys)
-+                {
-+                    if (!context.IncrementalPrograms.Contains(path))
-+                        stale.Add(path);
-+                }
-+
-+                foreach (string path in stale)
-+                    programs.Remove(path);
-+            }
-+
-+            try
-+            {
-+                Directory.CreateDirectory(Path.GetDirectoryName(CachePath));
-+
-+                Store store = new Store { version = CacheVersion };
-+
-+                foreach (KeyValuePair<string, string> pair in context.SourceFingerprints)
-+                    store.files.Add(new FileEntry { path = pair.Key, hash = pair.Value });
-+
-+                foreach (KeyValuePair<string, string> pair in programs)
-+                    store.programs.Add(new ProgramEntry { path = pair.Key, deps = pair.Value });
-+
-+                File.WriteAllText(CachePath, JsonUtility.ToJson(store));
-+
-+                if (File.Exists(LegacyCachePath))
-+                    File.Delete(LegacyCachePath);
-+
-+                _loaded = true;
-+                _storedFiles = new Dictionary<string, string>(context.SourceFingerprints);
-+                _storedPrograms = programs;
-+            }
-+            catch (Exception e)
-+            {
-+                Debug.LogWarning("[U# Optimizer] incremental cache save failed: " + e.Message);
-+            }
-+        }
-+
-+        /// <summary>U#_OPT: returns a previously emitted assembly when every requested field signature still matches.</summary>
-+        internal static bool TryGetCachedAssembly(Dictionary<string, string> signatures, out byte[] assemblyBytes)
-+        {
-+            assemblyBytes = null;
-+
-+            try
-+            {
-+                if (signatures == null || signatures.Count == 0 ||
-+                    !File.Exists(AssemblyCachePath) || !File.Exists(AssemblyMetaPath))
++                if (symbol == null || symbol.ContainingType == null || symbol.ContainingType.IsGenericType)
 +                    return false;
-+
-+                AssemblyCacheMeta meta = JsonUtility.FromJson<AssemblyCacheMeta>(File.ReadAllText(AssemblyMetaPath));
-+                if (meta == null || meta.version != AssemblyCacheVersion || meta.fields == null)
-+                    return false;
-+
-+                Dictionary<string, string> stored = new Dictionary<string, string>();
-+                foreach (FieldCacheEntry entry in meta.fields)
++                if (!visited.Add(symbol))
++                    return true;
++                if (symbol is IFieldSymbol field)
 +                {
-+                    if (entry != null && !string.IsNullOrEmpty(entry.path) && entry.signature != null)
-+                        stored[entry.path] = entry.signature;
++                    if (!field.IsConst)
++                        return !field.IsStatic && Include(field.ContainingType);
 +                }
-+
-+                foreach (KeyValuePair<string, string> pair in signatures)
++                else if (symbol is IMethodSymbol method)
 +                {
-+                    if (!stored.TryGetValue(pair.Key, out string storedSignature) || storedSignature != pair.Value)
++                    if (method.MethodKind != MethodKind.Ordinary || method.IsGenericMethod ||
++                        method.IsExtensionMethod || method.PartialDefinitionPart != null || method.PartialImplementationPart != null)
++                        return false;
++                    if (!method.IsStatic)
++                        return Include(method.ContainingType);
++                }
++                else return false;
++                work.Enqueue(symbol);
++                return true;
++            }
++
++            const int digestWidth = 44; // Base64 SHA-256
++            int index = 0;
++            foreach (var n in Regions(changed, root))
++            {
++                if (string.CompareOrdinal(before.bodies, index, after.bodies, index, digestWidth) != 0)
++                {
++                    SyntaxNode declaration = n is LiteralExpressionSyntax ? n.Parent.Parent : n.Parent;
++                    if (!Follow(changed.semanticModel.GetDeclaredSymbol(declaration)))
 +                        return false;
 +                }
-+
-+                assemblyBytes = File.ReadAllBytes(AssemblyCachePath);
-+                return assemblyBytes.Length > 0;
++                index += digestWidth;
 +            }
-+            catch (Exception e)
-+            {
-+                Debug.LogWarning("[U# Optimizer] incremental assembly cache load failed: " + e.Message);
++            if (index != after.bodies.Length)
 +                return false;
++
++            // Text only prefilters. Resolve matching identifiers through Roslyn,
++            // including using static, aliases, escaped names and overloads.
++            var lookups = new Dictionary<ModuleBinding, ILookup<string, SimpleNameSyntax>>();
++            while (work.Count > 0)
++            {
++                ISymbol target = work.Dequeue();
++                foreach (var module in modules)
++                {
++                    string source = module.sourceText;
++                    if (!source.Contains(target.Name) && !source.Contains(@"\u") && !source.Contains(@"\U"))
++                        continue;
++                    if (!lookups.TryGetValue(module, out var names))
++                        lookups[module] = names = module.tree.GetRoot().DescendantNodes()
++                            .OfType<SimpleNameSyntax>().ToLookup(n => n.Identifier.ValueText, StringComparer.Ordinal);
++                    foreach (var name in names[target.Name])
++                    {
++                        var info = module.semanticModel.GetSymbolInfo(name);
++                        if (info.Symbol == null)
++                            return false;
++                        if (!SymbolEqualityComparer.Default.Equals(info.Symbol.OriginalDefinition, target.OriginalDefinition))
++                            continue;
++                        var owner = name.FirstAncestorOrSelf<MemberDeclarationSyntax>();
++                        if (owner is MethodDeclarationSyntax caller)
++                        {
++                            var body = (SyntaxNode)caller.Body ?? caller.ExpressionBody;
++                            if (body == null || !body.Span.Contains(name.Span) ||
++                                !Follow(module.semanticModel.GetDeclaredSymbol(caller)))
++                                return false;
++                        }
++                        else if (owner is FieldDeclarationSyntax)
++                        {
++                            var variable = name.FirstAncestorOrSelf<VariableDeclaratorSyntax>();
++                            if (variable?.Initializer == null || !variable.Initializer.Span.Contains(name.Span) ||
++                                !Follow(module.semanticModel.GetDeclaredSymbol(variable)))
++                                return false;
++                        }
++                        else return false;
++                    }
++                }
 +            }
++            // Unused or unknown declarations still need compiler diagnostics.
++            return selected.Count > 0;
 +        }
 +
-+        /// <summary>U#_OPT: merges field signatures and stores the emitted assembly for the next domain reload.</summary>
-+        internal static void SaveCachedAssembly(byte[] assemblyBytes, Dictionary<string, string> signatures)
++        public static (INamedTypeSymbol, ModuleBinding)[] Filter(
++            (INamedTypeSymbol, ModuleBinding)[] bindings, CompilationContext context)
 +        {
-+            if (assemblyBytes == null || assemblyBytes.Length == 0 || signatures == null || signatures.Count == 0)
-+                return;
-+
-+            try
++            lock (Gate)
 +            {
-+                Directory.CreateDirectory(Path.GetDirectoryName(AssemblyCachePath));
-+
-+                Dictionary<string, string> stored = new Dictionary<string, string>();
-+                if (File.Exists(AssemblyMetaPath))
++                context.IncrementalEpoch = ++_epoch;
++                if (!context.Options.IsEditorBuild)
 +                {
-+                    AssemblyCacheMeta previous = JsonUtility.FromJson<AssemblyCacheMeta>(File.ReadAllText(AssemblyMetaPath));
-+                    if (previous != null && previous.version == AssemblyCacheVersion && previous.fields != null)
++                    Invalidate();
++                    return bindings;
++                }
++
++                var modules = context.ModuleBindings.OrderBy(GetKey, StringComparer.Ordinal).ToArray();
++                var roots = bindings.ToDictionary(b => GetKey(b.Item2), b => b.Item1, StringComparer.Ordinal);
++                string environment = null;
++                try
++                {
++                    environment = EnvironmentKey(context, modules, roots);
++                }
++                catch (Exception ex)
++                {
++                    Debug.LogWarning("[U# Optimizer] Unavailable compile identity: " + ex.Message);
++                }
++                if (environment == null)
++                {
++                    Invalidate();
++                    return bindings;
++                }
++
++                Snapshot old = context.Options.IncrementalForceFullRecompile ? null : Load();
++                var current = new Snapshot { version = CacheVersion, environment = environment };
++                bool full = old == null || old.environment != environment || old.files.Count != modules.Length ||
++                            bindings.Any(b => !b.Item2.hasSerializedProgram || string.IsNullOrEmpty(b.Item2.programIdentity));
++                var changed = new HashSet<string>(StringComparer.Ordinal);
++                bool semantic = false;
++                int edits = 0;
++                for (int i = 0; i < modules.Length; i++)
++                {
++                    ModuleBinding module = modules[i];
++                    string path = GetKey(module);
++                    string hash = Hash(module.sourceText);
++                    Entry previous = full ? null : old.files[i];
++                    bool root = roots.TryGetValue(path, out INamedTypeSymbol type);
++                    if (previous != null && root && previous.referenceExports?.Length != 44)
++                        full = true;
++                    if (!full && previous != null && previous.path == path && previous.hash == hash)
 +                    {
-+                        foreach (FieldCacheEntry entry in previous.fields)
++                        current.files.Add(previous);
++                        continue;
++                    }
++
++                    string shape = root ? LeafShape(type, module) : "";
++                    var entry = new Entry { path = path, hash = hash, shape = shape,
++                        referenceExports = previous?.referenceExports ?? "" };
++                    DescribeRegions(entry, module, type);
++                    current.files.Add(entry);
++                    if (full)
++                        continue;
++                    if (++edits > 1 || previous.path != path)
++                    {
++                        full = true;
++                        continue;
++                    }
++                    if (root && shape.Length != 0 && previous.shape == shape && IsIsolated(type, module, modules))
++                        changed.Add(path);
++                    else
++                    {
++                        try
 +                        {
-+                            if (entry != null && !string.IsNullOrEmpty(entry.path) && entry.signature != null)
-+                                stored[entry.path] = entry.signature;
++                            semantic = TrySelect(module, previous, entry, modules, roots, changed);
 +                        }
++                        catch (Exception ex)
++                        {
++                            Debug.LogWarning("[U# Optimizer] Uncertain dependencies, compiling all programs. " + ex.Message);
++                        }
++                        full = !semantic;
 +                    }
 +                }
 +
-+                foreach (KeyValuePair<string, string> pair in signatures)
-+                    stored[pair.Key] = pair.Value;
++                if (full || changed.Count > 0)
++                {
++                    // Remove the prior success marker before any output can be replaced.
++                    // An aborted bind, emit, ApplyProgram or process restart must miss.
++                    Invalidate();
++                    context.IncrementalBindAll = !full && semantic;
++                    current.checksum = Checksum(current);
++                    context.IncrementalSnapshot = JsonUtility.ToJson(current);
++                }
++                if (full)
++                    return bindings;
 +
-+                AssemblyCacheMeta meta = new AssemblyCacheMeta { version = AssemblyCacheVersion };
-+                foreach (KeyValuePair<string, string> pair in stored)
-+                    meta.fields.Add(new FieldCacheEntry { path = pair.Key, signature = pair.Value });
-+
-+                File.WriteAllBytes(AssemblyCachePath, assemblyBytes);
-+                File.WriteAllText(AssemblyMetaPath, JsonUtility.ToJson(meta));
-+            }
-+            catch (Exception e)
-+            {
-+                Debug.LogWarning("[U# Optimizer] incremental assembly cache save failed: " + e.Message);
++                var selected = new List<(INamedTypeSymbol, ModuleBinding)>();
++                foreach (var binding in bindings)
++                {
++                    if (changed.Contains(GetKey(binding.Item2)))
++                        selected.Add(binding);
++                    else
++                    {
++                        binding.Item2.incrementalSkipped = true;
++                        context.IncrementalSkippedCount++;
++                    }
++                }
++                return selected.ToArray();
 +            }
 +        }
 +
-+        /// <summary>U#_OPT: deletes the incremental cache so the next compile starts from a clean state.</summary>
-+        public static void ClearCache()
++        // A new or removed call can change the export table on another program
++        // even when its own source is unchanged. Compare the complete bound set
++        // before emitting any candidate, and widen on any difference.
++        internal static (INamedTypeSymbol, ModuleBinding)[] AfterBind(
++            (INamedTypeSymbol, ModuleBinding)[] all, (INamedTypeSymbol, ModuleBinding)[] selected,
++            CompilationContext context)
 +        {
-+            _loaded = false;
-+            _storedFiles = null;
-+            _storedPrograms = null;
++            if (context.IncrementalSnapshot == null || (all.Length != selected.Length && !context.IncrementalBindAll))
++                return selected;
 +
 +            try
 +            {
-+                bool deleted = false;
-+
-+                if (File.Exists(CachePath))
++                Snapshot next = JsonUtility.FromJson<Snapshot>(context.IncrementalSnapshot);
++                var files = next.files.ToDictionary(f => f.path, StringComparer.Ordinal);
++                bool changed = false;
++                foreach (var root in all)
 +                {
-+                    File.Delete(CachePath);
-+                    deleted = true;
++                    Entry entry = files[GetKey(root.Item2)];
++                    string exports = Hash(context.ReferenceExports(root));
++                    if (entry.referenceExports == exports)
++                        continue;
++                    entry.referenceExports = exports;
++                    root.Item2.incrementalSkipped = false;
++                    changed = true;
 +                }
-+
-+                if (File.Exists(LegacyCachePath))
-+                {
-+                    File.Delete(LegacyCachePath);
-+                    deleted = true;
-+                }
-+
-+                if (File.Exists(AssemblyCachePath))
-+                {
-+                    File.Delete(AssemblyCachePath);
-+                    deleted = true;
-+                }
-+
-+                if (File.Exists(AssemblyMetaPath))
-+                {
-+                    File.Delete(AssemblyMetaPath);
-+                    deleted = true;
-+                }
-+
-+                if (deleted)
-+                    Debug.Log("[U# Optimizer] cleared incremental cache: " + CachePath);
-+                else
-+                    Debug.Log("[U# Optimizer] incremental cache is already empty: " + CachePath);
++                if (!changed)
++                    return selected;
++                next.checksum = Checksum(next);
++                context.IncrementalSnapshot = JsonUtility.ToJson(next);
++                var result = all.Where(r => !r.Item2.incrementalSkipped).ToArray();
++                context.IncrementalSkippedCount = all.Length - result.Length;
++                return result;
 +            }
-+            catch (Exception e)
++            catch (Exception ex)
 +            {
-+                Debug.LogWarning("[U# Optimizer] incremental cache clear failed: " + e.Message);
++                Debug.LogWarning("[U# Optimizer] Cannot verify exports, compiling all programs. " + ex.Message);
++                context.IncrementalSnapshot = null;
++                context.IncrementalSkippedCount = 0;
++                foreach (var item in all)
++                    item.Item2.incrementalSkipped = false;
++                return all;
++            }
++        }
++
++        private static void Invalidate()
++        {
++            if (File.Exists(CachePath))
++                File.Delete(CachePath);
++        }
++
++        // Called after ApplyProgram and scene fixup succeed, never from the worker.
++        public static void Commit(CompilationContext context)
++        {
++            lock (Gate)
++            {
++                if (context.IncrementalEpoch != _epoch || context.IncrementalSnapshot == null)
++                    return;
++                try
++                {
++                    Directory.CreateDirectory(DirectoryPath);
++                    File.WriteAllText(TempPath, context.IncrementalSnapshot);
++                    File.Move(TempPath, CachePath);
++                }
++                catch (Exception ex)
++                {
++                    Debug.LogWarning("[U# Optimizer] Could not publish snapshot: " + ex.Message);
++                }
++            }
++        }
++
++        public static void ClearCache()
++        {
++            lock (Gate)
++            {
++                ++_epoch;
++                foreach (string path in new[] { CachePath, TempPath, DirectoryPath + "DSHIncremental.json",
++                    DirectoryPath + "UdonSharpIncrementalAssembly.dll", DirectoryPath + "UdonSharpIncrementalAssembly.json" })
++                {
++                    try
++                    {
++                        if (File.Exists(path))
++                            File.Delete(path);
++                    }
++                    catch (Exception ex)
++                    {
++                        Debug.LogWarning("[U# Optimizer] Could not delete " + path + ": " + ex.Message);
++                    }
++                }
 +            }
 +        }
 +    }
 +}
 diff --git a/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Editors/UdonSharpSettings.cs b/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Editors/UdonSharpSettings.cs
-index f6ca2b2..41992a4 100644
+index f6ca2b2..22a1be5 100644
 --- a/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Editors/UdonSharpSettings.cs
 +++ b/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/Editors/UdonSharpSettings.cs
 @@ -1,11 +1,13 @@
@@ -1305,7 +1606,7 @@ index f6ca2b2..41992a4 100644
          private static readonly GUIContent _includeInlineCodeLabel = new GUIContent("Inline code", "Include C# inline in generated assembly");
          private static readonly GUIContent _listenForVrcExceptionsLabel = new GUIContent("Listen for client exceptions", "Listens for exceptions from Udon and tries to match them to scripts in the project");
          private static readonly GUIContent _scanningBlackListLabel = new GUIContent("Scanning blacklist", "Directories to not watch for source code changes and not include in class lookups");
-+        private static readonly GUIContent _incrementalCompileLabel = new GUIContent("Incremental compile (U# Optimizer)", "Only recompile the U# programs whose source files (or dependencies) changed since the last successful compile. Disable to always compile all programs.");
++        private static readonly GUIContent _incrementalCompileLabel = new GUIContent("Incremental compile (U# Optimizer)", "Reuse unchanged editor programs for isolated method edits. Client builds and uncertain changes always rebuild all programs.");
          private static readonly GUIContent _forceCompileLabel = new GUIContent("Force compile on upload", "Forces Unity to synchronously compile scripts when a world build is started. Unity will complain and throw errors, but it seems to work. This is a less intrusive way to prevent Unity from corrupting assemblies on upload.");
          private static readonly GUIContent _outputLogWatcherModeLabel = new GUIContent("Output log watch mode", "The log watcher will read log messages from the VRC log and forward them to the editor's console. Prefix mode will only show messages with a given prefix string.");
          private static readonly GUIContent _prefixArrayLabel = new GUIContent("Prefixes", "The list of prefixes that the log watcher will forward to the editor from in-game");
@@ -1317,7 +1618,7 @@ index f6ca2b2..41992a4 100644
 +
 +                    if (!settings.enableIncrementalCompile)
 +                    {
-+                        EditorGUILayout.HelpBox("Incremental compile is disabled: every compile recompiles all U# programs. Enable it to skip programs unaffected by the last source changes.", MessageType.Info);
++                        EditorGUILayout.HelpBox("Incremental compile is disabled: every compile recompiles all U# programs. Enable it to skip unchanged editor programs on safe edits.", MessageType.Info);
 +                    }
 +
 +                    if (GUILayout.Button(new GUIContent("Clear U# Optimizer cache", "Delete the U# Optimizer cache files. The next compile rebuilds every program.")))
@@ -1329,7 +1630,7 @@ index f6ca2b2..41992a4 100644
  
                      // Interface settings
 diff --git a/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/UdonSharpProgramAsset.cs b/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/UdonSharpProgramAsset.cs
-index 21a0578..105661c 100644
+index 21a0578..67ad7a4 100644
 --- a/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/UdonSharpProgramAsset.cs
 +++ b/Packages/com.vrchat.worlds/Integrations/UdonSharp/Editor/UdonSharpProgramAsset.cs
 @@ -1,4 +1,4 @@
@@ -1338,12 +1639,28 @@ index 21a0578..105661c 100644
  using JetBrains.Annotations;
  using System;
  using System.Collections.Generic;
-@@ -295,7 +295,7 @@ namespace UdonSharp
-             if (!forceCompile && !IsAnyScriptDirty())
-                 return;
+@@ -285,17 +285,19 @@ namespace UdonSharp
+         }
  
+         /// <summary>
+-        /// Compiles all U# programs in the project. If forceCompile is true, will skip checking for file changes to skip compile tasks
++        /// Compiles all U# programs in the project. A forced compile bypasses the incremental filter.
+         /// </summary>
+         /// <param name="forceCompile"></param>
+         /// <param name="editorBuild"></param>
+         [PublicAPI]
+         public static void CompileAllCsPrograms(bool forceCompile = false, bool editorBuild = true)
+         {
+-            if (!forceCompile && !IsAnyScriptDirty())
+-                return;
+-
 -            UdonSharpCompilerV1.Compile(new UdonSharpCompileOptions() { IsEditorBuild = editorBuild });
-+            UdonSharpCompilerV1.Compile(new UdonSharpCompileOptions() { IsEditorBuild = editorBuild, IncrementalForceFullRecompile = forceCompile || !UdonSharpEditor.UdonSharpSettings.GetOrCreateSettings().enableIncrementalCompile }); // U#_OPT
++            // U#_OPT: a source-only fast path misses macro, target and output changes.
++            UdonSharpCompilerV1.Compile(new UdonSharpCompileOptions
++            {
++                IsEditorBuild = editorBuild,
++                IncrementalForceFullRecompile = forceCompile
++            });
          }
  
          private static UdonSharpProgramAsset[] _programAssetCache;

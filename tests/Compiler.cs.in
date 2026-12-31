@@ -1,0 +1,556 @@
+// Offline host for actual compiler fragments. Dotnet runs in a new temporary directory.
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Text.Json;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Emit;
+using Debug = UnityEngine.Debug;
+using UdonSharpCompilerV1 = UdonSharp.Compiler.Tests;
+using Cache = UdonSharp.Compiler.UdonSharpIncrementalCache;
+using UnityEditor;
+using UnityEditor.Compilation;
+using UdonSharpEditor;
+
+namespace UnityEngine
+{
+    static class Debug
+    {
+        public static void Log(string s) {}
+        public static void LogWarning(string s) => Console.WriteLine(s);
+    }
+    static class JsonUtility
+    {
+        static readonly JsonSerializerOptions Options = new() { IncludeFields = true };
+        public static string ToJson<T>(T v) => JsonSerializer.Serialize(v, Options);
+        public static T FromJson<T>(string s) => JsonSerializer.Deserialize<T>(s, Options);
+    }
+}
+namespace UnityEditor
+{
+    public enum BuildTarget { NoTarget, StandaloneWindows64, Android }
+    static class EditorUserBuildSettings { public static BuildTarget activeBuildTarget = BuildTarget.StandaloneWindows64; }
+}
+namespace UnityEditor.Compilation
+{
+    enum AssembliesType { Editor, PlayerWithoutTestAssemblies }
+    class Assembly
+    {
+        public string name="Assembly-CSharp";
+        public string[] sourceFiles, defines;
+    }
+    static class CompilationPipeline
+    {
+        public static Assembly Current=new();
+        public static Assembly[] GetAssemblies(AssembliesType kind) => new[]{Current};
+    }
+}
+namespace UdonSharpEditor
+{
+    class UdonSharpSettings
+    {
+        public static UdonSharpSettings Instance = new();
+        public static IEnumerable<string> FilterBlacklistedPaths(IEnumerable<string> paths) => paths;
+        public static UdonSharpSettings GetSettings() => Instance;
+        public static UdonSharpSettings GetOrCreateSettings() => Instance;
+        public bool enableIncrementalCompile=true, buildDebugInfo=true, includeInlineCode=true;
+    }
+    class UdonSharpEditorCache
+    {
+        public enum DebugInfoType { Editor, Client }
+        public static UdonSharpEditorCache Instance = new();
+        public DebugInfoType LastBuildType = DebugInfoType.Editor;
+    }
+}
+
+namespace UdonSharp.Compiler
+{
+    // OPTIONS
+    class ModuleBinding
+    {
+        public string filePath, sourceText, assembly, programIdentity;
+        public bool incrementalSkipped, hasSerializedProgram=true;
+        public object programAsset;
+        public TestBinder binding;
+        public SyntaxTree tree;
+        public SemanticModel semanticModel;
+    }
+    // Use real Roslyn symbols for hierarchy and overload identity. The small
+    // binder stand-in recognizes explicit peer calls in these fixtures only.
+    class UdonSharpBehaviour {}
+    class UdonSharpBehaviourMethodSymbol
+    {
+        public IMethodSymbol RoslynSymbol;
+        public bool IsStatic => RoslynSymbol.IsStatic;
+        public bool NeedsExportFromReference;
+    }
+    class TestBinder
+    {
+        public readonly HashSet<ISymbol> Called = new(SymbolEqualityComparer.Default);
+        public TestType GetTypeSymbol(Type sdk) => null;
+        public TestType GetTypeSymbol(INamedTypeSymbol symbol) => symbol == null ||
+            symbol.ToDisplayString()=="UdonSharp.UdonSharpBehaviour" ? null : new TestType(symbol,this);
+    }
+    class TestType
+    {
+        readonly INamedTypeSymbol type;
+        readonly TestBinder binder;
+        public TestType(INamedTypeSymbol type,TestBinder binder) { this.type=type; this.binder=binder; }
+        public TestType BaseType => binder.GetTypeSymbol(type.BaseType);
+        public IEnumerable<T> GetMembers<T>(TestBinder ctx) => type.GetMembers().OfType<IMethodSymbol>()
+            .Select(m=>new UdonSharpBehaviourMethodSymbol { RoslynSymbol=m, NeedsExportFromReference=ctx.Called.Contains(m) }).Cast<T>();
+    }
+    class CompilationContext
+    {
+        static bool IsUdonSharpAssembly(string name) => false;
+        // ASSEMBLIES
+        public UdonSharpCompileOptions Options;
+        public Dictionary<string,string> SourceFingerprints = new();
+        public HashSet<string> IncrementalPrograms = new();
+        public int IncrementalSkippedCount, IncrementalEpoch, ErrorCount;
+        public string IncrementalSnapshot;
+        public bool IncrementalBindAll;
+        public static string Demand = "";
+        public static Func<string,string> Exports;
+        // REFERENCE_EXPORTS
+        public string ReferenceExports((INamedTypeSymbol, ModuleBinding) root) =>
+            Exports==null ? Demand+RealReferenceExports(root) : Exports(root.Item1.Name);
+        public ModuleBinding[] ModuleBindings;
+        public CSharpCompilation RoslynCompilation;
+        public void AddDiagnostic(DiagnosticSeverity severity, Location location, string message)
+        {
+            if (severity == DiagnosticSeverity.Error) ErrorCount++;
+        }
+    }
+    static class UdonSharpUtils
+    {
+        public static void Log(string s) {}
+        public static IEnumerable<string> GetProjectDefines(string[] values, bool editor, BuildTarget target) => values;
+        public class UdonSharpAssemblyLoadStripScope : IDisposable { public void Dispose() {} }
+    }
+    static class TypeSymbol { public static string GetFullTypeName(INamedTypeSymbol type) => type.ToDisplayString(); }
+
+    static class Tests
+    {
+        // LEGACY
+        static void PrintStageTime(string name, Stopwatch sw) {}
+        static UdonSharpCompileOptions captured;
+        static bool IsAnyScriptDirty() => false;
+        // WRAPPER
+        static UdonSharpCompileOptions CurrentJob, _queuedOptions;
+        static readonly List<bool> finished = new();
+        static bool simulateQueue;
+        static void WaitForCompile()
+        {
+            if (CurrentJob == null) return;
+            finished.Add(CurrentJob.IsEditorBuild);
+            if (!CurrentJob.IsEditorBuild && simulateQueue) Compile();
+            CurrentJob = null;
+        }
+        // SYNC
+        // ENTRY
+            // QUEUE
+            captured=options;
+            if (simulateQueue) CurrentJob=options;
+        }
+
+        static void BindAllPrograms((INamedTypeSymbol, ModuleBinding)[] roots, CompilationContext ctx)
+        {
+            var binder=new TestBinder();
+            foreach(var (_,module) in roots) module.binding=binder;
+            foreach(var module in ctx.ModuleBindings.Where(m=>m.programAsset==null || m.binding!=null))
+                foreach(var call in module.tree.GetRoot().DescendantNodes().OfType<InvocationExpressionSyntax>())
+                    if(call.Expression is MemberAccessExpressionSyntax access &&
+                       !(access.Expression is ThisExpressionSyntax || access.Expression is BaseExpressionSyntax) &&
+                       module.semanticModel.GetSymbolInfo(call).Symbol is IMethodSymbol method)
+                        binder.Called.Add(method);
+        }
+        static bool boundAll;
+        static string[] selected;
+        static System.Reflection.Assembly loaded;
+        static void CompilePrograms((INamedTypeSymbol,ModuleBinding)[] rootUdonSharpTypes,
+                                    CompilationContext compilationContext, CSharpCompilation compilation)
+        {
+            // EMIT
+            // BIND
+            // AFTER_BIND
+            loaded=assembly;
+            selected=rootTypesToCompile.Select(r=>r.Item1.Name).OrderBy(x=>x).ToArray();
+            foreach(var root in rootTypesToCompile) root.Item2.assembly=".code_start\n.code_end\n";
+        }
+
+        const string A="public sealed class A { public int x=1; private int Read() => 1; }";
+        const string B="public sealed class B { public int x=1; }";
+        static readonly MetadataReference Core=MetadataReference.CreateFromFile(typeof(object).Assembly.Location);
+        static int failures, total;
+        static void Check(bool ok,string name)
+        {
+            total++;
+            if(!ok) failures++;
+            Console.WriteLine($"{(ok?"PASS":"FAIL")} {name}");
+        }
+        static bool Run(string a=A, string b=B, string helper=null, bool editor=true,
+            BuildTarget target=BuildTarget.StandaloneWindows64, string define="DEMO",
+            bool force=false, bool missing=false, string identity="A", bool commit=true,
+            bool clearBeforeCommit=false, bool implicitOptions=false, string extraReference=null, string third=null)
+        {
+            selected=Array.Empty<string>();
+            loaded=null;
+            Compile(implicitOptions?null:new UdonSharpCompileOptions {
+                IsEditorBuild=editor, CurrentBuildTarget=target, IncrementalForceFullRecompile=force });
+            var opt=new CSharpParseOptions(LanguageVersion.CSharp9,preprocessorSymbols:new[]{define});
+            var mods=new List<ModuleBinding>();
+            // Stub base type allows the legacy signature algorithm to run unchanged.
+            string Source(string text) => text.Replace("class A {","class A : UdonSharp.UdonSharpBehaviour {")
+                                             .Replace("class B {","class B : UdonSharp.UdonSharpBehaviour {");
+            void Add(string path,string src,bool root=false)
+            {
+                mods.Add(new ModuleBinding { filePath=path,sourceText=src,tree=CSharpSyntaxTree.ParseText(src,opt,path),
+                    programAsset=root?new object():null,programIdentity=path=="A.cs"?identity:path,
+                    hasSerializedProgram=path!="A.cs" || !missing });
+            }
+            Add("A.cs",Source(a),true);
+            Add("B.cs",Source(b),true);
+            if(third!=null) Add("C.cs",third,true);
+            Add("Stub.cs","namespace UdonSharp { public class UdonSharpBehaviour {} }");
+            if(helper!=null) Add("Helper.cs",helper);
+            var refs=new List<MetadataReference>{Core};
+            if(extraReference!=null) refs.Add(MetadataReference.CreateFromFile(extraReference));
+            var compilation=CSharpCompilation.Create("Offline"+Guid.NewGuid().ToString("N"),
+                mods.Select(m=>m.tree),refs,new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+            foreach(var m in mods) m.semanticModel=compilation.GetSemanticModel(m.tree);
+            var ctx=new CompilationContext {Options=captured,ModuleBindings=mods.ToArray(),RoslynCompilation=compilation};
+            var roots=mods.Take(third==null?2:3).Select(m=>(compilation.GetTypeByMetadataName(Path.GetFileNameWithoutExtension(m.filePath)),m)).ToArray();
+            CompilePrograms(roots,ctx,compilation);
+            boundAll=ctx.IncrementalBindAll;
+            if(ctx.ErrorCount!=0) return false;
+            if(ctx.IncrementalSkippedCount != roots.Length-selected.Length ||
+               roots.Any(x=>x.m.incrementalSkipped==selected.Contains(x.Item1.Name)))
+                throw new Exception("Inconsistent skipped-program state");
+            if(clearBeforeCommit) Cache.ClearCache();
+            if(commit)
+            {
+                Cache.Commit(ctx);
+                UdonSharpEditorCache.Instance.LastBuildType=editor?UdonSharpEditorCache.DebugInfoType.Editor:UdonSharpEditorCache.DebugInfoType.Client;
+            }
+            return true;
+        }
+        static bool All => selected.Length==2;
+        static bool Bound(params string[] names) => boundAll && selected.SequenceEqual(names);
+        static bool HasA => selected.Contains("A");
+        static object X()
+        {
+            var t=loaded.GetType("A");
+            return t.GetField("x").GetValue(Activator.CreateInstance(t));
+        }
+        static void Reset()
+        {
+            CompilationContext.Demand="";
+            CompilationContext.Exports=null;
+            UdonSharpSettings.Instance=new();
+            UdonSharpEditorCache.Instance=new();
+            Cache.ClearCache();
+        }
+        static void Pair(string first,string second,string name)
+        {
+            Reset();
+            Check(Run(first) && loaded!=null && Run(second) && loaded!=null && X()==null,name);
+        }
+        static int Main()
+        {
+            Reset();
+            Check(Run() && All,"cold");
+            Check(Run() && selected.Length==0,"warm editor");
+            Check(Run(force:true) && All,"explicit force");
+            Check(Run(missing:true) && HasA,"missing asset");
+            Check(Run(identity:"replacement") && HasA,"asset replaced");
+            Reset(); Run();
+            Check(Run(editor:false) && All,"editor to client");
+            Check(Run(editor:false) && All,"repeated client");
+            Check(Run() && All,"client to editor");
+            Reset(); Run();
+            Check(Run(target:BuildTarget.Android) && All,"target");
+            Check(Run() && All,"target return");
+            UdonSharpSettings.Instance.enableIncrementalCompile=false;
+            Check(Run() && All,"direct compile respects disabled setting");
+            Check(Run(implicitOptions:true) && All,"default options respect disabled setting");
+            Reset(); Run();
+            UdonSharpSettings.Instance.buildDebugInfo=false;
+            Check(Run() && All,"debug option");
+            Reset(); Run();
+            Check(Run(extraReference:typeof(Tests).Assembly.Location) && All,"metadata references");
+            Reset();
+            const string macros="public sealed class A {\n#if DEMO\n public int x=1;\n#else\n public int x=2;\n#endif\n}";
+            Run(macros);
+            Check(Run(macros,define:"OTHER") && HasA && (int)X()==2,"effective symbols change field");
+            Reset(); Run();
+            Check(Run(A.Replace("=> 1","=> 2")) && selected.SequenceEqual(new[]{"A"}),"isolated instance method");
+            Reset();
+            const string outbound="public static class LocalHelper { public static int Read()=>7; }";
+            const string withCall="public sealed class A { public int x=1; private int Read() => LocalHelper.Read(); }";
+            Run(A,helper:outbound);
+            Check(Run(withCall,helper:outbound) && All,"leaf adds source call");
+            Check(Run(A,helper:outbound) && All,"leaf removes source call");
+            Reset();
+            const string outboundProp="public static class Properties { public static int Demand => 2; }";
+            Run(A,helper:outboundProp);
+            Check(Run(A.Replace("=> 1","=> Properties.Demand"),helper:outboundProp) && All,"leaf adds source property");
+            Reset();
+            const string external="public sealed class A { public string[] a; public bool Read(){ for(int i=0; i<a.Length; ++i) if(a[i].Contains(\"x\")) return true; return false; } }";
+            Run(external);
+            Check(Run(external.Replace("true","false")) && HasA && selected.Length==1,"external-only leaf");
+            Reset();
+            // Other binding roots can require a non-public inherited export even
+            // when nobody names the concrete leaf. Both edit directions need them.
+            const string family="public abstract class Parent : UdonSharp.UdonSharpBehaviour { protected void Trace(string s) {} }";
+            const string child="public sealed class A : Parent { private int Read() => 1; }";
+            const string sibling="public sealed class B : Parent { public void Call(B peer) { peer.Trace(\"x\"); } }";
+            Check(Run(child,sibling,family) && All,"inherited initial binding includes consumer");
+            Check(Run(child.Replace("=> 1","=> 2"),sibling,family) && Bound("A"),"inherited edit preserves sibling export demand");
+            Check(Run(child,sibling,family) && Bound("A"),"inherited undo preserves sibling export demand");
+            Check(Run(child,sibling,family) && selected.Length==0,"unchanged inherited programs reuse");
+            Reset();
+            const string indirect="public sealed class A : Mid { int Read()=>1; }";
+            const string ancestry=family+" public abstract class Mid : Parent {}";
+            Run(indirect,sibling,ancestry);
+            Check(Run(indirect.Replace("=>1","=>2"),sibling,ancestry) && Bound("A"),"transitive custom base");
+            Reset();
+            const string shadow="public class UdonSharpBehaviour : UdonSharp.UdonSharpBehaviour {}";
+            const string fake="public sealed class A : UdonSharpBehaviour { int Read()=>1; }";
+            Run(fake,helper:shadow);
+            Check(Run(fake.Replace("=>1","=>2"),helper:shadow) && Bound("A"),"same short name is not the SDK base");
+            Reset();
+            const string independent="public sealed class C : UdonSharp.UdonSharpBehaviour {}";
+            const string quiet="public sealed class B : Parent { public void Call(B peer) { } }";
+            Run(child,quiet,family,third:independent);
+            Check(Run(child,sibling,family,third:independent) && Bound("A","B"),"new inherited export widens to siblings only");
+            Check(Run(child,sibling.Replace("\"x\"","\"y\""),family,third:independent) && Bound("B"),"unchanged inherited demand emits caller only");
+            Check(Run(child,quiet,family,third:independent) && Bound("A","B"),"removed inherited export drops on both siblings");
+            Check(Run(child,quiet,family,third:independent) && selected.Length==0,"post-export snapshot warm");
+            const string secondCaller="public sealed class A : Parent { public void Call(A peer){ peer.Trace(\"y\"); } }";
+            const string noCall="public sealed class A : Parent { public void Call(A peer){ } }";
+            Reset(); Run(secondCaller,sibling,family,third:independent);
+            Check(Run(noCall,sibling,family,third:independent) && Bound("A"),"removing one of two callers keeps sibling cached");
+            Check(Run(noCall,quiet,family,third:independent) && Bound("A","B"),"only last removed caller changes export set");
+            Check(Run(secondCaller,quiet,family,third:independent) && Bound("A","B"),"first restored caller updates both programs");
+            Check(Run(secondCaller,sibling,family,third:independent) && Bound("B"),"second caller leaves demand unchanged");
+            const string layered="public sealed partial class A : Parent { public void Call(A peer){ CallPeer(peer); } }";
+            const string addon="public sealed partial class A { static void CallPeer(A peer){ peer.Trace(\"x\"); } }";
+            const string emptyAddon="public sealed partial class A { static void CallPeer(A peer){ } }";
+            Reset(); Run(layered,quiet,family+addon,third:independent);
+            Check(Run(layered,quiet,family+emptyAddon,third:independent) && Bound("A","B"),"partial static caller drops shared export");
+            Check(Run(layered,quiet,family+addon,third:independent) && Bound("A","B"),"partial static caller restores shared export");
+            const string peer="public sealed class C : UdonSharp.UdonSharpBehaviour { internal void Other(){} public void Always(){} }";
+            const string caller="public sealed class B : Parent { public void Call(C peer) { } }";
+            string otherCall=caller.Replace("peer) { }","peer) { peer.Other(); }");
+            string publicCall=caller.Replace("peer) { }","peer) { peer.Always(); }");
+            Reset(); Run(child,caller,family,third:peer);
+            Check(Run(child,publicCall,family,third:peer) && Bound("B"),"already-public target remains cached");
+            Check(Run(child,otherCall,family,third:peer) && Bound("B","C"),"changed export outside caller hierarchy");
+            Check(Run(child,caller,family,third:peer) && Bound("B","C"),"unrelated target export removal");
+            Reset(); Run(child,sibling,family,third:independent);
+            CompilationContext.Exports=name=>throw new InvalidOperationException("missing binder");
+            Check(Run(child,quiet,family,third:independent) && selected.Length==3,"export lookup exception restores all flags");
+            CompilationContext.Exports=null;
+            Check(Run(child,quiet,family,third:independent) && selected.Length==3,"failed lookup cannot publish snapshot");
+            Reset();
+            const string shared="public abstract partial class Parent : UdonSharp.UdonSharpBehaviour { protected virtual int Step(){ return 1; } }";
+            const string middle="public class A : Parent { public int seed=1; protected override int Step(){ return base.Step()+1; } }";
+            const string bottom="public sealed class B : A { public int Query() => Step(); }";
+            Run(middle,bottom,shared,third:independent);
+            Check(Run(middle,bottom,shared.Replace("return 1;","return 2;"),third:independent) && Bound("A","B"),"partial abstract ancestor selects descendants");
+            Check(Run(middle,bottom,shared,third:independent) && Bound("A","B"),"ancestor undo selects descendants");
+            Check(Run(middle.Replace("+1","+2"),bottom,shared,third:independent) && Bound("A","B"),"override selects owner and descendant");
+            Check(Run(middle,bottom,shared,third:independent) && Bound("A","B"),"override undo");
+            Check(Run(middle.Replace("seed=1","seed=2"),bottom,shared,third:independent) && Bound("A","B"),"inherited literal initializers");
+            Check(Run(middle,bottom,shared,third:independent) && Bound("A","B"),"inherited literal undo");
+            Check(Run(middle,bottom,shared.Replace("return 1;","int t=2;\nreturn t;"),third:independent) && Bound("A","B"),"multiline edits in instance-only ancestor");
+            Check(Run(middle,bottom,shared,third:independent) && Bound("A","B"),"multiline ancestor undo");
+            Check(Run(middle,bottom.Replace("Query()","Query(int arg)"),shared,third:independent) && selected.Length==3,"inherited signature falls back");
+            Run(middle,bottom,shared,third:independent);
+            Check(Run(middle,bottom.Replace("Step();","Step()\n#if DEMO\n+1\n#endif\n;"),shared,third:independent) && selected.Length==3,"inherited directives fall back");
+            const string mixed="public sealed class A : Parent { int Read(){ return 1; } public static int Shared()=>4; }";
+            const string user="public sealed class B : Parent { int Read()=>A.Shared(); }";
+            Reset(); Run(mixed,user,family,third:independent);
+            Check(Run(mixed.Replace("=>4","=>5"),user,family,third:independent) && Bound("B"),"inherited static helper targets consumer");
+            Check(Run(mixed,user,family,third:independent) && Bound("B"),"inherited static helper undo");
+            Check(Run(mixed.Replace("return 1;","\nreturn 1;"),user,family,third:independent) && selected.Length==3,"line shifts before copied methods fall back");
+            const string split="public abstract partial class Parent { protected int Work()=>3; }";
+            const string primary="public abstract partial class Parent : UdonSharp.UdonSharpBehaviour {}";
+            Reset(); Run(child+primary,quiet,split,third:independent);
+            Check(Run(child+primary,quiet,split.Replace("=>3","=>4"),third:independent) && Bound("A","B"),"partial base in separate file");
+            const string overloaded="public abstract class Parent : UdonSharp.UdonSharpBehaviour { protected void Trace(int i){} protected void Trace(string s){} }";
+            Reset(); Run(child,sibling,overloaded,third:independent);
+            Check(Run(child,sibling.Replace("\"x\"","1"),overloaded,third:independent) && Bound("A","B"),"same export count different overload");
+            Reset(); Run(child,quiet,family,third:independent);
+            Check(Run(child.Replace("=> 1","=> 2"),sibling,family,third:independent) && selected.Length==3,"simultaneous inherited edits fall back");
+            Reset();
+            const string use="public sealed class A { public int[] x=new int[H.Size]; }";
+            Run(use,helper:"class H { public const int Size=4096; }");
+            Check(Run(use,helper:"class H { public const int Size=65536; }") && HasA &&
+                  ((int[])X()).Length==65536,"cross-file constant array");
+            Reset();
+            const string callback="public enum E { Idle } public sealed class A { int i; private void Tick(){ ++i; } }";
+            const string holder="public sealed class B { public A other; }";
+            const string changedCallback="public enum E { Idle } public sealed class A { int i; private void Tick(){ i+=2; } }";
+            Reset(); Run(callback,holder);
+            Check(Run(changedCallback,holder) && HasA && selected.Length==1 && boundAll,"referenced private callback with related enum");
+            Check(Run(callback,holder) && HasA && selected.Length==1 && boundAll,"referenced private callback undo");
+            CompilationContext.Demand="extra";
+            Check(Run(changedCallback,holder) && All,"callback export changes force all");
+            Check(Run(callback.Replace("void Tick","void Step"),holder) && All,"callback declaration changes force all");
+            CompilationContext.Demand="";
+            Reset();
+            const string defaults="public sealed class A { public int x=7; }";
+            Reset(); Run(defaults);
+            Check(Run(defaults.Replace("=7","=9")) && HasA && selected.Length==1 && (int)X()==9,"literal field default");
+            const string helpers="public static class Util { public static int Scale(int a)=>a+4; }";
+            const string indirectUse="using U=Util; public sealed class A { public int x=U.Scale(2); }";
+            Reset(); Run(indirectUse,helper:helpers);
+            Check(Run(indirectUse,helper:helpers.Replace("+4","+5")) && selected.Length==1 && HasA && (int)X()==7,"aliased static helper initializer");
+            const string transit="public static class Sizes { public const int Span=4; public const int Size=Span*2; }";
+            const string arraySource="using static Sizes; public sealed class A { public int[] x=new int[Size]; }";
+            Reset(); Run(arraySource,helper:transit);
+            Check(Run(arraySource,helper:transit.Replace("=4","=6")) && HasA && selected.Length==1 &&
+                ((int[])X()).Length==12,"transitive imported constant");
+            const string alsoUses="public sealed class B { int F()=>Sizes.Span; }";
+            Reset(); Run(arraySource,alsoUses,transit);
+            Check(Run(arraySource,alsoUses,transit.Replace("=4","=6")) && All,"shared constant includes all consumers");
+            const string chain="public static class Util { public static int Seed()=>1; public static int Twice()=>Seed()*2; }";
+            const string chainA="public sealed class A { public int x=Util.Twice(); }";
+            const string other="public sealed class B { int Seed()=>1; int Get()=>Seed(); }";
+            Reset(); Run(chainA,other,chain);
+            Check(Run(chainA,other,chain.Replace("=>1","=>2")) && selected.Length==1 && HasA && (int)X()==4,"semantic method chain rejects homonym");
+            Check(Run(chainA,other,chain) && selected.Length==1 && HasA && (int)X()==2,"semantic method undo");
+            Check(Run(chainA,other,chain) && selected.Length==0,"semantic warm cache");
+            Reset(); Run(chainA,other,chain);
+            Check(Run(chainA,other,chain.Replace("=>1","=>\n1")) && All,"line shifts refresh debug info");
+            Reset(); Run(chainA,other,chain);
+            Check(Run(chainA,other,chain.Replace("int Seed","long Seed").Replace("=>Seed()","=>(int)Seed()")) && All,"static declaration change");
+            Reset(); Run(chainA,other,chain);
+            Check(!Run(chainA,other,chain.Replace("=>1","=>Missing")),"helper diagnostic never skipped");
+            Check(Run(chainA,other,chain) && All,"failed helper cannot reuse snapshot");
+            const string viaBase="public abstract class Super : UdonSharp.UdonSharpBehaviour { public int x=Sizes.Size; } ";
+            const string sub="public sealed class A : Super { }";
+            Reset(); Run(sub,helper:transit+viaBase);
+            Check(Run(sub,helper:transit.Replace("=4","=6")+viaBase) && selected.Length==1 && HasA && (int)X()==12,"inherited constant consumer");
+            const string opt="public sealed class A { int Read(int n=Sizes.Size)=>n; }";
+            Reset(); Run(opt,helper:transit);
+            Check(Run(opt,helper:transit.Replace("=4","=6")) && All,"optional argument fail closed");
+            Reset(); Run(indirectUse,helper:helpers);
+            CompilationContext.Demand="Parent.Trace(string)";
+            Check(Run(indirectUse,helper:helpers.Replace("+4","+5")) && All,"new reference export widens before emit");
+            CompilationContext.Demand="";
+            Check(Run(indirectUse,helper:helpers) && All,"removed reference export widens before emit");
+            Reset(); Run(indirectUse,helper:helpers);
+            Check(Run(indirectUse,B.Replace("=1","=2"),helpers.Replace("+4","+5")) && All,"mixed dependency changes");
+            Reset();
+            const string partial="public sealed partial class A { }";
+            Run(partial,helper:"public sealed partial class A { public int x=1; }");
+            Check(Run(partial,helper:"public sealed partial class A { public int x=2; }") && HasA && (int)X()==2,"partial");
+            Reset();
+            const string baseRoot="public sealed class A : H { }";
+            Run(baseRoot,helper:"public class H { public int x=1; }");
+            Check(Run(baseRoot,helper:"public class H { public int x=2; }") && HasA && (int)X()==2,"base");
+            Reset();
+            const string consumer="public sealed class A { public int x=B.Get(); }";
+            const string producer="public sealed class B { public static int Get()=>1; }";
+            Run(consumer,producer);
+            Check(Run(consumer,producer.Replace("=>1","=>2")) && HasA && (int)X()==2,"root dependency");
+            Reset(); Run();
+            Check(Run(helper:"class Extra {}") && All,"added file");
+            Check(Run(helper:"class Renamed {}") && All,"renamed declaration");
+            Check(Run() && All,"deleted file");
+            Reset(); Run(helper:"class Helper {}");
+            Check(!Run(helper:"class Helper { int F()=>Missing; }"),"semantic error");
+            Pair("public sealed class A { public string x=\"null\"; }","public sealed class A { public string x=null; }","null literal vs text");
+            Pair("public sealed class A { public string x=\"default\"; }","public sealed class A { public string x; }","default vs text");
+            Reset(); Run();
+            string b2=B.Replace("=1","=2");
+            Run(A.Replace("=1","=int.Parse(\"2\")"),b2);
+            Check(Run(A,b2) && HasA && (int)X()==1,"mixed roots restore correct value");
+            Reset(); Run(); Run(A.Replace("=1","=2"),commit:false);
+            Check(Run() && All,"interrupted generation forces rebuild");
+            Reset(); Run(clearBeforeCommit:true);
+            Check(Run() && All,"clear while running");
+            Reset(); Run();
+            File.WriteAllText("Library/UdonSharpCache/UdonSharpIncrementalCache.json","{");
+            Check(Run() && All,"corrupt store");
+            Reset();
+            Check(Run() && All,"clear then compile");
+            const string cacheDir="Library/UdonSharpCache/";
+            Check(!File.Exists(cacheDir+"UdonSharpIncrementalAssembly.dll"),"no executable cache written");
+            File.WriteAllText(cacheDir+"UdonSharpIncrementalAssembly.dll","old");
+            File.WriteAllText(cacheDir+"UdonSharpIncrementalAssembly.json","old");
+            File.WriteAllText(cacheDir+"DSHIncremental.json","old");
+            Cache.ClearCache();
+            Check(Directory.GetFiles(cacheDir).Length==0,"clean legacy cache");
+            Reset(); Run();
+            File.WriteAllText(cacheDir+"UdonSharpIncrementalCache.json","{\"version\":5,\"files\":[],\"programs\":[]}");
+            Check(Run() && All,"v5 migration requires rebuild");
+            string snapshot=cacheDir+"UdonSharpIncrementalCache.json";
+            string good=File.ReadAllText(snapshot);
+            string older=good.Replace("\"version\":9","\"version\":7");
+            File.WriteAllText(snapshot,older);
+            Check(good!=older && Run() && All,"v7 migration requires rebuild");
+            string v8=good.Replace("\"version\":9","\"version\":8");
+            File.WriteAllText(snapshot,v8);
+            Check(good!=v8 && Run() && All,"global v8 export snapshot cannot be reused");
+            string broken=good.Replace("\"referenceExports\":\"","\"referenceExports\":\"changed");
+            File.WriteAllText(snapshot,broken);
+            Check(good!=broken && Run() && All,"altered reference export checksum");
+            Reset(); Run(A,"public sealed class B { public A a; }");
+            Check(Run(A.Replace("=> 1","=> 2"),"public sealed class B { public A a; }") && All,"referenced root");
+            Reset(); Run(A,"public sealed class B { public A a; }");
+            Check(Run(A.Replace("=> 1","=> 2"),@"public sealed class B { public \u0041 a; }") && All,"changed second file");
+            Reset();
+            captured=null;
+            CompileAllCsPrograms(editorBuild:false);
+            Check(captured!=null && !captured.IsEditorBuild && captured.IncrementalForceFullRecompile,
+                "public client request with clean source");
+            captured=null;
+            CompileAllCsPrograms(forceCompile:true);
+            Check(captured!=null && captured.IncrementalForceFullRecompile,"public force");
+            captured=null;
+            UdonSharpSettings.Instance.enableIncrementalCompile=false;
+            CompileAllCsPrograms();
+            Check(captured!=null && captured.IncrementalForceFullRecompile,"public disabled setting with clean source");
+
+            Reset();
+            simulateQueue=true;
+            Compile();
+            CompileAllCsPrograms(forceCompile:true);
+            Compile();
+            Check(_queuedOptions?.IncrementalForceFullRecompile==true,"preserve queued force");
+            CompileSync(new UdonSharpCompileOptions {IsEditorBuild=false});
+            Check(finished.SequenceEqual(new[]{true,true,false}) && CurrentJob==null &&
+                  _queuedOptions?.IsEditorBuild==true,"SDK receives client output before follow-up editor request");
+            finished.Clear();
+            // Simulate cleanup after a failed earlier job with an outstanding request.
+            CompileSync(new UdonSharpCompileOptions {IsEditorBuild=false});
+            Check(finished.SequenceEqual(new[]{true,false}) && CurrentJob==null,
+                "drain orphan request before client");
+            var input=CompilationPipeline.Current;
+            input.sourceFiles=new[]{"A.cs","B.cs"};
+            input.defines=new[]{"FIRST"};
+            var target=BuildTarget.StandaloneWindows64;
+            CompilationContext.GetAllFilteredSourcePaths(true).ToArray();
+            var old=CompilationContext.GetBuildAssemblies(true,target).Single();
+            input.sourceFiles=new[]{"A.cs","Renamed.cs"};
+            input.defines=new[]{"SECOND"};
+            var updated=CompilationContext.GetBuildAssemblies(true,target).Single();
+            Check(old.Defines.Single()=="FIRST" && updated.Defines.Single()=="SECOND","same target changed assembly defines");
+            Check(updated.SourceFiles.SequenceEqual(input.sourceFiles),"same target changed source list");
+            Check(CompilationContext.GetAllFilteredSourcePaths(true).ToHashSet().SetEquals(input.sourceFiles),
+                "rehash sees the current compile inputs");
+            Console.WriteLine($"Compiler failures: {failures}/{total}");
+            return failures==0?0:1;
+        }
+    }
+}
